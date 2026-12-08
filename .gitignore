@@ -1,0 +1,17 @@
+# Python / OS
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+
+# Large Miles training datasets (download via GitHub Release `miles-global-v1-data`)
+model_training/data/miles_global_v1/shards/
+*_train.jsonl
+*_val.jsonl
+*.tar.gz
+*.tar.gz.sha256
+
+# Local models, checkpoints, and runtime outputs
+checkpoints/
+models/
+smoke_out/
