@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import random
 import re
 import struct
@@ -49,7 +50,12 @@ from pruner_grouped_xml import (
 )
 
 REALMOBILE_DIR = ROOT_DIR / "raw_data/realmobile"
-AC_SHARD_0 = Path("/Users/yangzhentao/Personal/AIPhone/tree_sft/raw_data/android_control/android_control-00000-of-00020")
+AC_SHARD_0 = Path(
+    os.environ.get(
+        "AC_SHARD_0",
+        str(ROOT_DIR / "raw_data/android_control/android_control-00000-of-00020"),
+    )
+)
 AC_SHARD_1_URL = "https://storage.googleapis.com/gresearch/android_control/android_control-00001-of-00020"
 OUT_DIR = ROOT_DIR / "data"
 

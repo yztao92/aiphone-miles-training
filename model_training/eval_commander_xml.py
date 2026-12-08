@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -30,10 +31,13 @@ from commander_protocol import (
 )
 from pruner_grouped_xml import prune_xml_grouped
 
+REPO = Path(__file__).resolve().parent.parent
 PORT = 18092
-JD_DUMPS = Path("/Users/yangzhentao/Personal/AIPhone/bench/jd_dumps")
-V3_DUMPS = Path("/Users/yangzhentao/Personal/AIPhone/bench/suite_v3/dumps")
-LLAMA_SERVER = Path("/Users/yangzhentao/Personal/AIPhone/tree_sft/build-host-mac/bin/llama-server")
+JD_DUMPS = Path(os.environ.get("JD_DUMPS", str(REPO / "bench/jd_dumps")))
+V3_DUMPS = Path(os.environ.get("V3_DUMPS", str(REPO / "bench/suite_v3/dumps")))
+LLAMA_SERVER = Path(
+    os.environ.get("LLAMA_SERVER", str(REPO / "tree_sft/build-host-mac/bin/llama-server"))
+)
 
 
 def find_ids_matching(elements: Dict[int, Any], keywords: List[str], clickable_only: bool = True) -> List[int]:

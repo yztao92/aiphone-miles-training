@@ -1,6 +1,6 @@
 # AIPhone — Miles 多任务训练仓库 (`aiphone-miles-training`)
 
-本仓库（`yztao92/aiphone-miles-training`）是面向 GPU 集群（如昆山超算 / H200 / A100 / L4）的**自包含 Miles 训练独立仓库**，仅包含 SFT + GRPO RL 训练、规则奖励函数（Reward Verifier）、数据集构建/校验脚本、128 条冒烟子集与单测，不包含 Android 端或历史主仓库大文件。
+本仓库（`yztao92/aiphone-miles-training`）是面向多卡 GPU 集群（H200 / A100 / L4）的**自包含 Miles 训练独立仓库**，仅包含 SFT + GRPO RL 训练、规则奖励函数（Reward Verifier）、数据集构建/校验脚本、128 条冒烟子集与单测，不包含 Android 端或历史主仓库大文件。
 
 ---
 
@@ -53,28 +53,20 @@
 
 ### Step 1：拉取代码
 
-直接克隆本独立仓库（默认分支 `main`，体积极小、不包含无关历史大文件）：
+直接克隆本公开独立仓库（默认分支 `main`，无需鉴权，体积极小、不包含无关历史大文件）：
 
 ```bash
-git clone git@github.com:yztao92/aiphone-miles-training.git
+git clone https://github.com/yztao92/aiphone-miles-training.git
 cd aiphone-miles-training
 ```
 
-> 若集群未配置 GitHub SSH，可改用 HTTPS（配合 `gh auth login` 或 PAT）：
-> ```bash
-> git clone https://github.com/yztao92/aiphone-miles-training.git
-> cd aiphone-miles-training
-> ```
-
 ### Step 2：下载并校验全量数据集
 
-确保已安装并登录 GitHub CLI（`gh auth login`），然后从 Release `miles-global-v1-data` 下载并解压到 `model_training/data/miles_global_v1/`：
+直接从公开 Release [`miles-global-v1-data`](https://github.com/yztao92/aiphone-miles-training/releases/tag/miles-global-v1-data) 通过 `curl` 下载（无需登录）并解压到 `model_training/data/miles_global_v1/`：
 
 ```bash
-gh release download miles-global-v1-data \
-  --repo yztao92/aiphone-miles-training \
-  -p "miles_global_v1_dataset.tar.gz" \
-  -p "miles_global_v1_dataset.tar.gz.sha256"
+curl -fLO https://github.com/yztao92/aiphone-miles-training/releases/download/miles-global-v1-data/miles_global_v1_dataset.tar.gz
+curl -fLO https://github.com/yztao92/aiphone-miles-training/releases/download/miles-global-v1-data/miles_global_v1_dataset.tar.gz.sha256
 
 # 校验 SHA256（Linux 使用 sha256sum，macOS 使用 shasum -a 256）
 sha256sum -c miles_global_v1_dataset.tar.gz.sha256
@@ -85,6 +77,14 @@ tar -xzf miles_global_v1_dataset.tar.gz -C model_training/data/miles_global_v1/
 # 确认 7 个数据文件齐全
 ls -lh model_training/data/miles_global_v1/
 ```
+
+> 可选：如环境已安装 GitHub CLI（`gh`），也可使用 `gh release download` 下载：
+> ```bash
+> gh release download miles-global-v1-data \
+>   --repo yztao92/aiphone-miles-training \
+>   -p "miles_global_v1_dataset.tar.gz" \
+>   -p "miles_global_v1_dataset.tar.gz.sha256"
+> ```
 
 ### Step 3：运行本地单测与 Reward 导入自检
 
