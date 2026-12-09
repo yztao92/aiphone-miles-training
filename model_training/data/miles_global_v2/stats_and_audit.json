@@ -1,0 +1,222 @@
+{
+  "counts": {
+    "raw_unique_items_by_bucket": {
+      "tool_call": 23234,
+      "multi_turn": 10303,
+      "android_t3a": 64523
+    },
+    "raw_rl_pool_by_bucket": {
+      "tool_call": 22269,
+      "multi_turn": 28279,
+      "android_t3a": 64523
+    },
+    "raw_dpo_pool": 8987,
+    "stale_t3a_wait_infeasible_filtered": 1325,
+    "t3a_infeasible_refreshed": 2665,
+    "apigen_stale_abstain_reclassified": 0,
+    "sft_train": 39158,
+    "sft_val": 2003,
+    "sft_smoke_128": 128,
+    "rl_train": 70496,
+    "rl_val": 3637,
+    "rl_smoke_128": 128,
+    "dpo_train": 8442,
+    "dpo_val": 450
+  },
+  "sft_train_bucket_counts": {
+    "tool_call": 11687,
+    "multi_turn": 9788,
+    "android_t3a": 17683
+  },
+  "sft_train_bucket_pct": {
+    "android_t3a": 45.16,
+    "multi_turn": 25.0,
+    "tool_call": 29.85
+  },
+  "sft_train_sources": {
+    "toolace": 5327,
+    "when2call": 4833,
+    "toucan": 7490,
+    "android_control_t3a": 17683,
+    "apigen_mt": 3825
+  },
+  "sft_train_subtypes": {
+    "toolace_no_tool": 392,
+    "when2call_clarify": 1696,
+    "when2call_abstain": 1173,
+    "toolace_parallel": 2013,
+    "toucan_mt_error_recovery": 1561,
+    "t3a_click": 10415,
+    "toolace_single": 2184,
+    "toucan_single": 222,
+    "apigen_mt_retail": 2546,
+    "toucan_parallel": 2043,
+    "t3a_navigate_back": 650,
+    "t3a_input_text": 1443,
+    "toucan_mt": 1568,
+    "when2call_call": 1487,
+    "t3a_open_app": 1308,
+    "t3a_scroll": 1953,
+    "toolace_mt": 686,
+    "toucan_mt_parallel": 2096,
+    "apigen_mt_airline": 1279,
+    "t3a_summary": 968,
+    "when2call_direct": 477,
+    "t3a_infeasible": 341,
+    "t3a_complete": 570,
+    "toolace_mt_parallel": 52,
+    "t3a_navigate_home": 8,
+    "t3a_long_press": 27
+  },
+  "rl_train_bucket_counts": {
+    "multi_turn": 17620,
+    "tool_call": 21055,
+    "android_t3a": 31821
+  },
+  "rl_train_bucket_pct": {
+    "android_t3a": 45.14,
+    "multi_turn": 24.99,
+    "tool_call": 29.87
+  },
+  "rl_train_sources": {
+    "toucan": 11626,
+    "when2call": 8944,
+    "toolace": 8946,
+    "android_control_t3a": 31821,
+    "apigen_mt": 9159
+  },
+  "rl_train_subtypes": {
+    "toucan_mt_call": 4400,
+    "when2call_abstain": 2192,
+    "when2call_direct": 900,
+    "toucan_parallel_call": 5612,
+    "toolace_single_call": 4759,
+    "t3a_open_app": 2349,
+    "t3a_input_text": 2582,
+    "toolace_parallel_call": 3671,
+    "t3a_click": 18762,
+    "when2call_call": 2676,
+    "apigen_mt_tool": 6666,
+    "t3a_infeasible": 606,
+    "t3a_complete": 1030,
+    "t3a_summary": 1736,
+    "t3a_scroll": 3543,
+    "when2call_clarify": 3176,
+    "toucan_error_recovery_call": 1213,
+    "apigen_mt_clarify": 2481,
+    "toolace_abstain": 83,
+    "t3a_navigate_back": 1155,
+    "toucan_single_call": 401,
+    "toolace_direct": 138,
+    "t3a_long_press": 45,
+    "toolace_clarify": 295,
+    "t3a_navigate_home": 13,
+    "apigen_mt_abstain": 12
+  },
+  "dpo_train_subtypes": {
+    "when2call_dpo_clarify_vs_call": 973,
+    "when2call_dpo_call_vs_abstain": 989,
+    "when2call_dpo_call_vs_clarify": 933,
+    "when2call_dpo_direct_vs_clarify": 283,
+    "when2call_dpo_call_vs_direct": 865,
+    "when2call_dpo_abstain_vs_call": 658,
+    "when2call_dpo_clarify_vs_direct": 855,
+    "when2call_dpo_abstain_vs_direct": 580,
+    "when2call_dpo_clarify_vs_abstain": 962,
+    "when2call_dpo_abstain_vs_clarify": 684,
+    "when2call_dpo_clarify_vs_clarify": 121,
+    "when2call_dpo_direct_vs_call": 264,
+    "when2call_dpo_direct_vs_direct": 232,
+    "when2call_dpo_abstain_vs_abstain": 43
+  },
+  "rl_smoke_128_bucket_counts": {
+    "android_t3a": 58,
+    "tool_call": 38,
+    "multi_turn": 32
+  },
+  "rl_smoke_128_bucket_pct": {
+    "android_t3a": 45.31,
+    "multi_turn": 25.0,
+    "tool_call": 29.69
+  },
+  "rl_smoke_128_subtypes": {
+    "t3a_scroll": 6,
+    "toolace_clarify": 7,
+    "toolace_parallel_call": 7,
+    "t3a_summary": 6,
+    "toolace_single_call": 7,
+    "apigen_mt_clarify": 4,
+    "when2call_abstain": 3,
+    "t3a_navigate_home": 5,
+    "t3a_open_app": 6,
+    "t3a_long_press": 5,
+    "when2call_clarify": 3,
+    "t3a_click": 6,
+    "toolace_abstain": 7,
+    "apigen_mt_abstain": 4,
+    "when2call_direct": 3,
+    "toolace_direct": 4,
+    "toucan_single_call": 3,
+    "when2call_call": 3,
+    "t3a_complete": 6,
+    "t3a_input_text": 6,
+    "t3a_navigate_back": 6,
+    "t3a_infeasible": 6,
+    "toucan_mt_call": 3,
+    "toucan_parallel_call": 6,
+    "apigen_mt_tool": 3,
+    "toucan_error_recovery_call": 3
+  },
+  "health_metrics": {
+    "parallel_share_sft": 30.84,
+    "parallel_share_rl": 24.0,
+    "bucket1_call_share_sft": 68.02,
+    "bucket1_call_share_rl": 68.07,
+    "mt_source_share_sft": {
+      "apigen_mt": 39.08,
+      "toolace": 7.54,
+      "toucan": 53.38
+    },
+    "mt_source_share_rl": {
+      "apigen_mt": 51.98,
+      "toolace": 5.29,
+      "toucan": 42.73
+    },
+    "t3a_infeasible_pct": 1.93,
+    "t3a_infeasible_pct_rl": 1.9,
+    "t3a_infeasible_unique_goals": 249,
+    "t3a_infeasible_unique_goals_sft": 193,
+    "t3a_infeasible_unique_goals_rl": 231,
+    "t3a_stale_wait_infeasible_count": 0,
+    "t3a_click_alts_coverage_pct": 7.06,
+    "apigen_abstain_count": 12,
+    "apigen_abstain_count_total": 13,
+    "dpo_train_count": 8442,
+    "dpo_val_count": 450,
+    "zero_overlap_gates": {
+      "sft_train_val_prompt_overlap": 0,
+      "rl_train_val_prompt_overlap": 0,
+      "dpo_train_val_prompt_overlap": 0,
+      "dpo_train_vs_sft_rl_val_overlap": 0,
+      "dpo_val_vs_sft_rl_train_overlap": 0,
+      "sft_rl_cross_train_val_overlap": 0,
+      "all_zero": true
+    }
+  },
+  "audit_gates": {
+    "sft_train_val_prompt_overlap": 0,
+    "rl_train_val_prompt_overlap": 0,
+    "dpo_train_val_prompt_overlap": 0,
+    "dpo_train_vs_sft_rl_val_overlap": 0,
+    "dpo_val_vs_sft_rl_train_overlap": 0,
+    "sft_rl_cross_train_val_overlap": 0,
+    "all_zero": true,
+    "leak_guard_index": {
+      "bfcl_exact_prompts": 2076,
+      "tau2_exact_prompts": 510,
+      "tau2_order_ids": 116,
+      "tau2_user_ids": 66,
+      "tau2_res_ids": 50
+    }
+  }
+}

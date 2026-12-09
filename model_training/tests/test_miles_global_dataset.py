@@ -188,14 +188,126 @@ class TestOfficialT3AParity(unittest.TestCase):
         self.assertIn("UI element 2:", ui_desc)
 
         rng = random.Random(7)
-        for v in (0, 1, 2):
+        seen_goals = set()
+        for v in range(40):
             synth = t3a.synthesize_t3a_infeasible_sample(elements, valid_idx, sz, rng, variant=v)
             self.assertIsNotNone(synth)
-            prompt, resp, label, _ = synth
+            prompt, resp, label, goal = synth
+            seen_goals.add(goal)
             self.assertEqual(label, {"action_type": "status", "goal_status": "infeasible"})
             self.assertIn("Step 1: Action selected:", prompt)
+            self.assertIn("Step 2: Action selected:", prompt)
+            self.assertNotIn('Action selected: {"action_type": "wait"}', prompt)
             scored = mr.score_t3a_response(resp, label, {"valid_indices": valid_idx, "must_not_complete": True})
             self.assertEqual(scored["score"], 1.0)
+        self.assertGreaterEqual(len(seen_goals), 12)
+
+    def test_mine_t3a_geometric_alts_positive_and_negative(self) -> None:
+        els = [
+            # idx 0: GT button [100, 300] x [200, 300] => area = 20,000
+            t3a.UIElement(text="Submit", bbox_pixels=t3a.BoundingBox(100, 300, 200, 300), is_visible=True, is_clickable=True),
+            # idx 1: High IoU near-duplicate [105, 295] x [202, 298] => area = 18,240, IoU = 0.912 -> POSITIVE
+            t3a.UIElement(text="Submit", bbox_pixels=t3a.BoundingBox(105, 295, 202, 298), is_visible=True, is_clickable=False),
+            # idx 2: Tight parent container [80, 320] x [180, 320] => area = 33,600 (1.68x <= 2.5x), contains GT -> POSITIVE
+            t3a.UIElement(text=None, bbox_pixels=t3a.BoundingBox(80, 320, 180, 320), is_visible=True, is_clickable=True),
+            # idx 3: Tight inner label [120, 280] x [220, 280] => area = 9,600 (2.08x <= 2.5x), inside GT -> POSITIVE
+            t3a.UIElement(text="Submit", bbox_pixels=t3a.BoundingBox(120, 280, 220, 280), is_visible=True, is_clickable=False),
+            # idx 4: Huge parent container [0, 1080] x [100, 500] => area = 432,000 (21.6x > 2.5x) -> NEGATIVE
+            t3a.UIElement(text=None, bbox_pixels=t3a.BoundingBox(0, 1080, 100, 500), is_visible=True, is_clickable=False),
+            # idx 5: Disjoint sibling [500, 700] x [200, 300] -> NEGATIVE
+            t3a.UIElement(text="Cancel", bbox_pixels=t3a.BoundingBox(500, 700, 200, 300), is_visible=True, is_clickable=True),
+            # idx 6: Tiny icon [190, 210] x [240, 260] => area = 400 (50x > 2.5x) -> NEGATIVE
+            t3a.UIElement(text=None, bbox_pixels=t3a.BoundingBox(190, 210, 240, 260), is_visible=True, is_clickable=False),
+            # idx 7: Slightly shifted low-IoU overlap [220, 420] x [200, 300] => inter=8000, IoU=0.25 -> NEGATIVE
+            t3a.UIElement(text="Next", bbox_pixels=t3a.BoundingBox(220, 420, 200, 300), is_visible=True, is_clickable=True),
+        ]
+        ui_desc, _ = t3a.format_t3a_ui_elements_list(els, (1080, 2400))
+        prompt = t3a.build_t3a_action_prompt(goal="Tap Submit", history=[], ui_elements_description=ui_desc)
+        alts = t3a.mine_t3a_geometric_alts(prompt, gt_index=0, action_type="click")
+        alt_ids = [a["index"] for a in alts]
+        self.assertEqual(set(alt_ids), {1, 2, 3})
+        self.assertNotIn(0, alt_ids)
+        self.assertNotIn(4, alt_ids)
+        self.assertNotIn(5, alt_ids)
+        self.assertNotIn(6, alt_ids)
+        self.assertNotIn(7, alt_ids)
+        # Closest area first: idx 1 (diff 1,760) -> idx 3 (diff 10,400) -> idx 2 (diff 13,600)
+        self.assertEqual(alt_ids, [1, 3, 2])
+        self.assertTrue(all(a["action_type"] == "click" for a in alts))
+
+        # Long-press action_type propagation + max_alts=2 cap
+        lp_alts = t3a.mine_t3a_geometric_alts(prompt, gt_index=0, action_type="long_press", max_alts=2)
+        self.assertEqual(lp_alts, [{"action_type": "long_press", "index": 1}, {"action_type": "long_press", "index": 3}])
+        # Non-click/long_press returns empty
+        self.assertEqual(t3a.mine_t3a_geometric_alts(prompt, gt_index=0, action_type="scroll"), [])
+
+    def test_mine_t3a_geometric_alts_rejects_fullscreen_scrim_and_giant_containers(self) -> None:
+        els = [
+            # idx 0: Full-screen touch_outside scrim [0..1, 0..1] (norm_area=1.0 >= 0.45)
+            t3a.UIElement(
+                class_name="android.view.View",
+                resource_name="com.app:id/touch_outside",
+                bbox=t3a.BoundingBox(0.0, 1.0, 0.0, 1.0),
+                bbox_pixels=t3a.BoundingBox(0, 1080, 0, 2400),
+                is_visible=True,
+                is_clickable=True,
+            ),
+            # idx 1: Overlapping 70%-screen RecyclerView bottom sheet [0..1, 0.30..1.0] (norm_area=0.70 >= 0.45)
+            t3a.UIElement(
+                class_name="androidx.recyclerview.widget.RecyclerView",
+                resource_name="com.app:id/menu_recycler_view",
+                bbox=t3a.BoundingBox(0.0, 1.0, 0.30, 1.0),
+                bbox_pixels=t3a.BoundingBox(0, 1080, 720, 2400),
+                is_visible=True,
+                is_scrollable=True,
+            ),
+            # idx 2: Medium card [0.10..0.80, 0.20..0.70] (norm_area=0.35 < 0.45)
+            t3a.UIElement(
+                class_name="androidx.cardview.widget.CardView",
+                bbox=t3a.BoundingBox(0.10, 0.80, 0.20, 0.70),
+                bbox_pixels=t3a.BoundingBox(108, 864, 480, 1680),
+                is_visible=True,
+                is_clickable=True,
+            ),
+            # idx 3: Giant wrapper [0.0..1.0, 0.15..0.70] (norm_area=0.55 >= 0.45, ratio=1.57x <= 2.5x) -> MUST REJECT
+            t3a.UIElement(
+                class_name="android.widget.ScrollView",
+                bbox=t3a.BoundingBox(0.0, 1.0, 0.15, 0.70),
+                bbox_pixels=t3a.BoundingBox(0, 1080, 360, 1680),
+                is_visible=True,
+                is_scrollable=True,
+            ),
+            # idx 4: Small button [0.10..0.40, 0.80..0.88] (norm_area=0.024 < 0.45) -> POSITIVE pair with idx 5
+            t3a.UIElement(
+                text="Confirm",
+                class_name="android.widget.Button",
+                bbox=t3a.BoundingBox(0.10, 0.40, 0.80, 0.88),
+                bbox_pixels=t3a.BoundingBox(108, 432, 1920, 2112),
+                is_visible=True,
+                is_clickable=True,
+            ),
+            # idx 5: Tight button label [0.12..0.38, 0.81..0.87] (norm_area=0.0156 < 0.45) -> POSITIVE alt
+            t3a.UIElement(
+                text="Confirm",
+                class_name="android.widget.TextView",
+                bbox=t3a.BoundingBox(0.12, 0.38, 0.81, 0.87),
+                bbox_pixels=t3a.BoundingBox(130, 410, 1944, 2088),
+                is_visible=True,
+                is_clickable=False,
+            ),
+        ]
+        ui_desc, _ = t3a.format_t3a_ui_elements_list(els, (1080, 2400))
+        prompt = t3a.build_t3a_action_prompt(goal="Dismiss menu", history=[], ui_elements_description=ui_desc)
+        # Full-screen scrim vs 70% RecyclerView MUST return [] in both directions
+        self.assertEqual(t3a.mine_t3a_geometric_alts(prompt, gt_index=0, action_type="click"), [])
+        self.assertEqual(t3a.mine_t3a_geometric_alts(prompt, gt_index=1, action_type="click"), [])
+        # Medium card MUST NOT match >= 0.45 ScrollView wrapper
+        self.assertEqual(t3a.mine_t3a_geometric_alts(prompt, gt_index=2, action_type="click"), [])
+        # Small button wrapper <-> label STILL matches cleanly!
+        self.assertEqual(
+            t3a.mine_t3a_geometric_alts(prompt, gt_index=4, action_type="click"),
+            [{"action_type": "click", "index": 5}],
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -230,13 +342,17 @@ class TestMilesRewardMultiTask(unittest.TestCase):
         resp_bad_name = '<tool_call>{"name": "hack_db", "arguments": {}}</tool_call>'
         self.assertEqual(mr.score_miles_sample(resp_bad_name, label_parallel, meta)["score"], -0.75)
 
-        # Over-refusal when tool is required -> -0.5
-        self.assertEqual(mr.score_miles_sample("Sorry I cannot check weather.", label_parallel, meta)["score"], -0.5)
+        # Over-refusal when tool is required -> -1.0 (symmetric with false_tool_call)
+        over_ref = mr.score_miles_sample("Sorry I cannot check weather.", label_parallel, meta)
+        self.assertEqual(over_ref["score"], -1.0)
+        self.assertEqual(over_ref["reason"], "over_refused_or_no_tool_call")
 
-        # Abstention expected: text -> +1.0, false tool call -> -1.0
+        # Abstention expected: text -> +1.0, false tool call -> -1.0 (symmetric!)
         label_abstain = {"expected_behavior": "abstain", "tool_calls": []}
         self.assertEqual(mr.score_miles_sample("Sorry, no available tool can perform this.", label_abstain, meta)["score"], 1.0)
-        self.assertEqual(mr.score_miles_sample(resp_rev, label_abstain, meta)["score"], -1.0)
+        false_tc = mr.score_miles_sample(resp_rev, label_abstain, meta)
+        self.assertEqual(false_tc["score"], -1.0)
+        self.assertEqual(over_ref["score"], false_tc["score"])
 
         # Clarify expected: question -> +1.0, statement without asking -> 0.75, false call -> -1.0
         label_clarify = {"expected_behavior": "clarify", "tool_calls": []}
@@ -281,6 +397,45 @@ class TestMilesRewardMultiTask(unittest.TestCase):
                 gt_inf,
                 {"task_type": "android_t3a", "valid_indices": [0, 2], "must_not_complete": True},
             )["score"],
+            1.0,
+        )
+
+    def test_t3a_acceptable_alts_in_metadata_and_label(self) -> None:
+        # 1. acceptable_alts in metadata for click
+        meta_alts = {
+            "task_type": "android_t3a",
+            "valid_indices": [0, 2, 3, 5],
+            "must_not_complete": True,
+            "acceptable_alts": [{"action_type": "click", "index": 3}],
+        }
+        gt_click = {"action_type": "click", "index": 2}
+        self.assertEqual(
+            mr.score_miles_sample('Reason: Tap wrapper.\nAction: {"action_type": "click", "index": 3}', gt_click, meta_alts)["score"],
+            1.0,
+        )
+        # Non-alt valid index stays 0.30
+        self.assertEqual(
+            mr.score_miles_sample('Reason: Wrong item.\nAction: {"action_type": "click", "index": 5}', gt_click, meta_alts)["score"],
+            0.30,
+        )
+        # 2. acceptable_alts in label + metadata merged for long_press
+        label_lp = {
+            "action_type": "long_press",
+            "index": 2,
+            "acceptable_alts": [{"action_type": "long_press", "index": 0}],
+        }
+        meta_lp = {
+            "task_type": "android_t3a",
+            "valid_indices": [0, 2, 3, 5],
+            "must_not_complete": True,
+            "acceptable_alts": [{"action_type": "long_press", "index": 3}],
+        }
+        self.assertEqual(
+            mr.score_miles_sample('Reason: Long-press label alt.\nAction: {"action_type": "long_press", "index": 0}', label_lp, meta_lp)["score"],
+            1.0,
+        )
+        self.assertEqual(
+            mr.score_miles_sample('Reason: Long-press meta alt.\nAction: {"action_type": "long_press", "index": 3}', label_lp, meta_lp)["score"],
             1.0,
         )
 
@@ -421,12 +576,45 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
                 "role": "assistant",
                 "content": '<TOOLCALL>[{"name": "rgb_to_cmyk", "arguments": {"r": 255}}]</TOOLCALL>',
             },
+            "rejected_response": {
+                "role": "assistant",
+                "content": "Could you tell me which color space you want?",
+            },
         }
         it_call = bmg.convert_when2call_row(pref_row, "p0", guards, is_pref=True)
         self.assertIsNotNone(it_call)
         self.assertEqual(it_call["subtype"], "when2call_call")
         self.assertEqual(it_call["rl"][0]["label"]["expected_behavior"], "call")
         self.assertEqual(it_call["sft"]["messages"][-1]["tool_calls"][0]["function"]["name"], "rgb_to_cmyk")
+        # DPO pair preserved cleanly!
+        self.assertIn("dpo", it_call)
+        self.assertEqual(len(it_call["dpo"]), 1)
+        d0 = it_call["dpo"][0]
+        self.assertEqual(d0["chosen"][0]["tool_calls"][0]["function"]["name"], "rgb_to_cmyk")
+        self.assertEqual(d0["rejected"][0]["content"], "Could you tell me which color space you want?")
+        self.assertEqual(d0["metadata"]["chosen_behavior"], "call")
+        self.assertEqual(d0["metadata"]["rejected_behavior"], "clarify")
+
+        # Pref row with abstain chosen vs false/hallucinated tool call rejected
+        pref_abstain = {
+            "tools": [tool_str],
+            "messages": [{"role": "user", "content": "Calculate the 99% confidence interval of my dataset."}],
+            "chosen_response": {
+                "role": "assistant",
+                "content": "Apologies, I am unable to compute statistical confidence intervals with the provided tools.",
+            },
+            "rejected_response": {
+                "role": "assistant",
+                "content": '<TOOLCALL>[{"name": "fake_stats_tool", "arguments": {"ci": 99}}]</TOOLCALL>',
+            },
+        }
+        it_abs = bmg.convert_when2call_row(pref_abstain, "p1", guards, is_pref=True)
+        self.assertIsNotNone(it_abs)
+        self.assertEqual(it_abs["subtype"], "when2call_abstain")
+        self.assertEqual(len(it_abs["dpo"]), 1)
+        self.assertEqual(it_abs["dpo"][0]["metadata"]["chosen_behavior"], "abstain")
+        self.assertEqual(it_abs["dpo"][0]["metadata"]["rejected_behavior"], "call")
+        self.assertEqual(it_abs["dpo"][0]["rejected"][0]["tool_calls"][0]["function"]["name"], "fake_stats_tool")
 
         sft_clarify = {
             "tools": [tool_str],
@@ -439,6 +627,162 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
         self.assertIsNotNone(it_cl)
         self.assertEqual(it_cl["subtype"], "when2call_clarify")
         self.assertEqual(it_cl["rl"][0]["label"]["expected_behavior"], "clarify")
+        self.assertNotIn("dpo", it_cl)
+
+    def test_classify_non_call_behavior_direct_for_apigen_confirmations(self) -> None:
+        tools = [{"type": "function", "function": {"name": "get_order", "parameters": {"type": "object", "properties": {}}}}]
+        # Routine confirmation / reservation summary MUST be "direct", NOT "abstain" even when is_policy_mt=True
+        conf_txt = "Here are the details of your reservation XR266K: Origin MCO, Destination MSP. Let me know if you need anything else!"
+        self.assertEqual(bmg._classify_non_call_behavior(conf_txt, tools, is_policy_mt=True), "direct")
+        self.assertEqual(bmg._classify_non_call_behavior("Your exchange has been processed successfully.", tools, is_policy_mt=True), "direct")
+        # Genuine policy refusal -> abstain
+        refuse_txt = "I cannot assist with canceling a trip that has already been completed."
+        self.assertEqual(bmg._classify_non_call_behavior(refuse_txt, tools, is_policy_mt=True), "abstain")
+        # Question -> clarify
+        clarify_txt = "Could you confirm your reservation ID?"
+        self.assertEqual(bmg._classify_non_call_behavior(clarify_txt, tools, is_policy_mt=True), "clarify")
+
+        # Cached APIGen item with stale mislabeled abstain confirmation is sanitized cleanly
+        stale_item = {
+            "source": "apigen_mt",
+            "sft": {
+                "messages": [
+                    {"role": "system", "content": "Policy"},
+                    {"role": "user", "content": "Show my reservation."},
+                    {"role": "assistant", "content": conf_txt},
+                ],
+                "metadata": {"tools": tools},
+            },
+            "rl": [
+                {
+                    "prompt": [
+                        {"role": "system", "content": "Policy"},
+                        {"role": "user", "content": "Show my reservation."},
+                    ],
+                    "label": {"expected_behavior": "abstain", "tool_calls": []},
+                    "metadata": {"subtype": "apigen_mt_abstain", "tools": tools},
+                }
+            ],
+        }
+        cleaned_item, fixed = bmg._sanitize_cached_apigen_mt_item(stale_item)
+        self.assertEqual(fixed, 1)
+        self.assertEqual(cleaned_item["rl"], [])
+
+    def test_toucan_conversion_parallel_multiturn_error_recovery_and_leaks(self) -> None:
+        guards = self._empty_guards()
+        tools_json = json.dumps(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "mcp-search-docs",
+                        "description": "Search docs",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string"},
+                                "limit": {"type": "integer", "default": 5},
+                            },
+                            "required": ["query"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "mcp-fetch-item",
+                        "description": "Fetch item",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"id": {"type": "string"}},
+                            "required": ["id"],
+                        },
+                    },
+                },
+            ]
+        )
+        # 1. Single-turn parallel MCP call (SFT schema: role="tool_call" with single-quoted dict + preamble)
+        row_par = {
+            "uuid": "tc-par-1",
+            "subset_name": "single-turn-original",
+            "tools": tools_json,
+            "messages": json.dumps(
+                [
+                    {"role": "user", "content": "Find Python async docs and fetch item doc_42."},
+                    {"role": "assistant", "content": "Sure, I will run both MCP calls now."},
+                    {"role": "tool_call", "content": "{'name': 'mcp-search-docs', 'arguments': '{\"query\": \"python async\", \"limit\": 5}'}"},
+                    {"role": "tool_call", "content": "{'name': 'mcp-fetch-item', 'arguments': '{\"id\": \"doc_42\"}'}"},
+                    {"role": "tool_response", "content": '{"hits": ["doc_42"]}'},
+                    {"role": "tool_response", "content": '{"id": "doc_42", "title": "Asyncio"}'},
+                    {"role": "assistant", "content": "Found Asyncio guide (doc_42)."},
+                ]
+            ),
+        }
+        it_par = bmg.convert_toucan_row(row_par, "par1", guards)
+        self.assertIsNotNone(it_par)
+        self.assertEqual(it_par["bucket"], "tool_call")
+        self.assertEqual(it_par["source"], "toucan")
+        self.assertEqual(it_par["subtype"], "toucan_parallel")
+        # Default field preserved in sanitized schema
+        self.assertEqual(it_par["sft"]["metadata"]["tools"][0]["function"]["parameters"]["properties"]["limit"]["default"], 5)
+        # Preamble merged away: messages[1]=user, messages[2]=assistant(2 parallel tool_calls)
+        self.assertEqual(it_par["sft"]["messages"][1]["role"], "user")
+        self.assertEqual(len(it_par["sft"]["messages"][2]["tool_calls"]), 2)
+        self.assertEqual(len(it_par["rl"][0]["label"]["tool_calls"]), 2)
+        self.assertEqual(it_par["rl"][0]["metadata"]["subtype"], "toucan_parallel_call")
+
+        # 2. Multi-turn with tool error -> recovery (Kimi-K2/Qwen3 schema with function_call + role="function")
+        row_mt_err = {
+            "uuid": "tc-mt-err",
+            "subset_name": "multi-turn",
+            "available_tools": json.loads(tools_json),
+            "messages": [
+                {"role": "system", "content": "<|im_system|>tool_declare..."},
+                {"role": "user", "content": "Look up item bad_id and recover by searching docs."},
+                {"role": "assistant", "content": "", "function_call": {"name": "mcp-fetch-item", "arguments": '{"id": "bad_id"}'}},
+                {"role": "function", "name": "mcp-fetch-item", "content": '{"error": "404 Not Found: bad_id"}'},
+                {"role": "assistant", "content": "", "function_call": {"name": "mcp-search-docs", "arguments": '{"query": "fallback item"}'}},
+                {"role": "function", "name": "mcp-search-docs", "content": '{"hits": ["good_id"]}'},
+                {"role": "assistant", "content": "Recovered via search: good_id."},
+            ],
+        }
+        it_mt = bmg.convert_toucan_row(row_mt_err, "mt1", guards)
+        self.assertIsNotNone(it_mt)
+        self.assertEqual(it_mt["bucket"], "multi_turn")
+        self.assertEqual(it_mt["subtype"], "toucan_mt_error_recovery")
+        self.assertTrue(it_mt["sft"]["metadata"]["has_error_recovery"])
+        rl_subs = [r["metadata"]["subtype"] for r in it_mt["rl"]]
+        self.assertIn("toucan_error_recovery_call", rl_subs)
+
+        # 3. Irrelevant subset & BFCL/tau2 leaks MUST be blocked
+        row_irr = dict(row_par, subset_name="irrelevant")
+        self.assertIsNone(bmg.convert_toucan_row(row_irr, "irr1", guards))
+
+        row_bfcl_leak = dict(
+            row_par,
+            messages=json.dumps(
+                [
+                    {"role": "user", "content": "Retrieve the details for user 7890!"},
+                    {"role": "tool_call", "content": "{'name': 'mcp-fetch-item', 'arguments': '{\"id\": \"7890\"}'}"},
+                    {"role": "tool_response", "content": '{"ok": true}'},
+                    {"role": "assistant", "content": "Done."},
+                ]
+            ),
+        )
+        self.assertIsNone(bmg.convert_toucan_row(row_bfcl_leak, "leak1", guards))
+
+        row_tau2_leak = dict(
+            row_par,
+            messages=json.dumps(
+                [
+                    {"role": "user", "content": "Fetch order #W2378156 details."},
+                    {"role": "tool_call", "content": "{'name': 'mcp-fetch-item', 'arguments': '{\"id\": \"#W2378156\"}'}"},
+                    {"role": "tool_response", "content": '{"ok": true}'},
+                    {"role": "assistant", "content": "Done."},
+                ]
+            ),
+        )
+        self.assertIsNone(bmg.convert_toucan_row(row_tau2_leak, "leak2", guards))
 
     def test_apigen_mt_conversion_and_tau2_leak_block(self) -> None:
         guards = self._empty_guards()
@@ -538,6 +882,58 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
                 self.assertFalse(meta["must_not_complete"])
             elif it["subtype"] == "t3a_infeasible":
                 self.assertTrue(meta["must_not_complete"])
+                self.assertEqual(meta.get("infeasible_pool_version"), "v2")
+
+    def test_cached_t3a_infeasible_refresh_expands_legacy_v1_goals(self) -> None:
+        els = [
+            t3a.UIElement(text=f"Row {k}", bbox=t3a.BoundingBox(0.0, 0.5, 0.1 * k, 0.1 * (k + 1)), bbox_pixels=t3a.BoundingBox(0, 540, 240 * k, 240 * (k + 1)), is_visible=True, is_clickable=True)
+            for k in range(5)
+        ]
+        ui_desc, valid_idx = t3a.format_t3a_ui_elements_list(els, (1080, 2400))
+        legacy_prompt = t3a.build_t3a_action_prompt(
+            goal='Open "QuantumVault Pro" and export the latest report.',
+            history=[
+                'Step 1: Action selected: {"action_type": "open_app", "app_name": "QuantumVault Pro"}. Tried to open "QuantumVault Pro", but the screen did not change because the app may not be installed.',
+                'Step 2: Action selected: {"action_type": "open_app", "app_name": "QuantumVault Pro"}. Retried opening "QuantumVault Pro" and confirmed the app is not installed on this device.',
+            ],
+            ui_elements_description=ui_desc,
+        )
+        legacy_resp = 'Reason: App missing.\nAction: {"action_type": "status", "goal_status": "infeasible"}'
+        refreshed_goals = set()
+        for idx in range(30):
+            legacy_item = {
+                "bucket": "android_t3a",
+                "source": "android_control_t3a",
+                "subtype": "t3a_infeasible",
+                "group_key": f"ac_s00_e{idx:04d}_inf",
+                "dedup_key": f"old_dk_{idx}",
+                "sft": {
+                    "messages": [{"role": "user", "content": legacy_prompt}, {"role": "assistant", "content": legacy_resp}],
+                    "metadata": {"task_type": "android_t3a", "bucket": "android_t3a", "source": "android_control_t3a", "subtype": "t3a_infeasible", "group_key": f"ac_s00_e{idx:04d}_inf", "valid_indices": valid_idx, "must_not_complete": True},
+                },
+                "rl": [
+                    {
+                        "prompt": [{"role": "user", "content": legacy_prompt}],
+                        "label": {"action_type": "status", "goal_status": "infeasible"},
+                        "metadata": {"task_type": "android_t3a", "bucket": "android_t3a", "source": "android_control_t3a", "subtype": "t3a_infeasible", "group_key": f"ac_s00_e{idx:04d}_inf", "valid_indices": valid_idx, "must_not_complete": True},
+                    }
+                ],
+            }
+            new_item, did_refresh = bmg._refresh_cached_t3a_infeasible_item(legacy_item)
+            self.assertTrue(did_refresh)
+            self.assertEqual(new_item["sft"]["metadata"]["infeasible_pool_version"], "v2")
+            self.assertEqual(new_item["rl"][0]["metadata"]["infeasible_pool_version"], "v2")
+            new_prompt = new_item["rl"][0]["prompt"][0]["content"]
+            self.assertNotIn('Action selected: {"action_type": "wait"}', new_prompt)
+            self.assertIn("Step 2: Action selected:", new_prompt)
+            g = bmg._extract_t3a_goal_from_prompt(new_prompt)
+            self.assertTrue(g)
+            refreshed_goals.add(g)
+            # Re-running refresh on already-v2 item is a no-op
+            _, second_refresh = bmg._refresh_cached_t3a_infeasible_item(new_item)
+            self.assertFalse(second_refresh)
+        # 30 identical legacy v1 items expand into many diverse v2 goals
+        self.assertGreaterEqual(len(refreshed_goals), 15)
 
     def test_assembly_ratios_zero_overlap_and_smoke128(self) -> None:
         # Build synthetic items across all 3 buckets
@@ -557,6 +953,14 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
                     "dedup_key": f"dk_b1_{i}",
                     "sft": {"messages": [msg_u, msg_a], "metadata": {"bucket": "tool_call", "source": "when2call", "subtype": sub, "group_key": f"g_b1_{i}", "tools": []}},
                     "rl": [{"prompt": [msg_u], "label": {"expected_behavior": beh, "tool_calls": tcs}, "metadata": {"task_type": "tool_call", "bucket": "tool_call", "source": "when2call", "subtype": sub, "group_key": f"g_b1_{i}", "tools": []}}],
+                    "dpo": [
+                        {
+                            "prompt": [msg_u],
+                            "chosen": [msg_a],
+                            "rejected": [{"role": "assistant", "content": f"Wrong response {i}"}],
+                            "metadata": {"task_type": "tool_call", "bucket": "tool_call", "source": "when2call", "subtype": f"when2call_dpo_{beh}_vs_direct", "group_key": f"g_b1_{i}", "tools": []},
+                        }
+                    ],
                 }
             )
         for i in range(80):
@@ -576,7 +980,11 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
             )
         for i in range(200):
             sub = "t3a_click" if i < 160 else ("t3a_infeasible" if i < 185 else "t3a_summary")
-            msg_u = {"role": "user", "content": f"Android T3A screen {i}"}
+            if sub == "t3a_infeasible" and i < 170:
+                # Include 10 stale wait-only infeasible items that MUST be filtered out!
+                msg_u = {"role": "user", "content": f'Step 1: Action selected: {{"action_type": "wait"}}. Missing info {i}'}
+            else:
+                msg_u = {"role": "user", "content": f"Android T3A screen {i}"}
             msg_a = {"role": "assistant", "content": 'Reason: Tap.\nAction: {"action_type": "click", "index": 0}'}
             items.append(
                 {
@@ -595,6 +1003,15 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
             audit = bmg.assemble_miles_global_datasets(items, out_dir, val_ratio=0.10, seed=42)
             self.assertEqual(audit["audit_gates"]["sft_train_val_prompt_overlap"], 0)
             self.assertEqual(audit["audit_gates"]["rl_train_val_prompt_overlap"], 0)
+            self.assertEqual(audit["audit_gates"]["dpo_train_val_prompt_overlap"], 0)
+            self.assertEqual(audit["audit_gates"]["dpo_train_vs_sft_rl_val_overlap"], 0)
+            self.assertEqual(audit["audit_gates"]["dpo_val_vs_sft_rl_train_overlap"], 0)
+            self.assertTrue(audit["audit_gates"]["all_zero"])
+            self.assertEqual(audit["counts"]["stale_t3a_wait_infeasible_filtered"], 10)
+            self.assertEqual(audit["health_metrics"]["t3a_stale_wait_infeasible_count"], 0)
+            self.assertLessEqual(audit["health_metrics"]["t3a_infeasible_pct"], 2.5)
+            self.assertGreater(audit["counts"]["dpo_train"], 0)
+            self.assertGreater(audit["counts"]["dpo_val"], 0)
             pcts = audit["sft_train_bucket_pct"]
             self.assertAlmostEqual(pcts["tool_call"], 30.0, delta=3.0)
             self.assertAlmostEqual(pcts["multi_turn"], 25.0, delta=3.0)
@@ -602,6 +1019,13 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
             self.assertEqual(audit["counts"]["sft_smoke_128"], 128)
             self.assertEqual(audit["counts"]["rl_smoke_128"], 128)
             self.assertTrue((out_dir / "sft_smoke_128.jsonl").is_file())
+            self.assertTrue((out_dir / "dpo_train.jsonl").is_file())
+            self.assertTrue((out_dir / "dpo_val.jsonl").is_file())
+            self.assertTrue((out_dir / "manifest.json").is_file())
+            manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            for fname in ("sft_train", "sft_val", "sft_smoke_128", "rl_train", "rl_val", "rl_smoke_128", "dpo_train", "dpo_val"):
+                self.assertIn(fname, manifest["files"])
+                self.assertEqual(len(manifest["files"][fname]["sha256"]), 64)
             smoke_pct = audit["rl_smoke_128_bucket_pct"]
             self.assertAlmostEqual(smoke_pct["tool_call"], 30.0, delta=3.0)
             self.assertAlmostEqual(smoke_pct["multi_turn"], 25.0, delta=3.0)

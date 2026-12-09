@@ -437,7 +437,7 @@ def score_tool_call_response(
 
     # Case B: Must invoke one or more valid tools
     if not pred_calls:
-        return {"score": -0.5, "reason": "over_refused_or_no_tool_call", "pred": []}
+        return {"score": -1.0, "reason": "over_refused_or_no_tool_call", "pred": []}
 
     # Penalize hallucinated tool names not in `tools`
     if valid_names and any(c["name"] not in valid_names for c in pred_calls):
@@ -517,7 +517,12 @@ def _score_t3a_action_pair(pred: Dict[str, Any], gt: Dict[str, Any]) -> float:
         return 0.10
 
     if p_act in ("click", "long_press"):
-        return 1.0 if pred.get("index") == gt.get("index") else 0.30
+        try:
+            p_idx = int(pred.get("index")) if pred.get("index") is not None else None
+            g_idx = int(gt.get("index")) if gt.get("index") is not None else None
+        except (TypeError, ValueError):
+            return 0.30
+        return 1.0 if (p_idx is not None and p_idx == g_idx) else 0.30
 
     if p_act == "input_text":
         p_txt = _norm_text(str(pred.get("text") or ""))
@@ -608,7 +613,17 @@ def score_t3a_response(
     targets: List[Dict[str, Any]] = []
     if label.get("action_type"):
         targets.append(label)
-    for alt in (label.get("acceptable_alts") or meta.get("acceptable_alts") or []):
+    raw_alts: List[Any] = []
+    if isinstance(label.get("acceptable_alts"), list):
+        raw_alts.extend(label["acceptable_alts"])
+    if isinstance(meta.get("acceptable_alts"), list):
+        raw_alts.extend(meta["acceptable_alts"])
+    for alt in raw_alts:
+        if isinstance(alt, str):
+            try:
+                alt = json.loads(alt)
+            except Exception:
+                alt = None
         if isinstance(alt, dict) and alt.get("action_type"):
             targets.append(alt)
 

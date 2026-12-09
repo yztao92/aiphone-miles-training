@@ -4,8 +4,9 @@ __pycache__/
 .DS_Store
 .venv/
 
-# Large Miles training datasets (download via GitHub Release `miles-global-v1-data`)
+# Large Miles training datasets (download via GitHub Release `miles-global-v2-data` / `miles-global-v1-data`)
 model_training/data/miles_global_v1/shards/
+model_training/data/miles_global_v2/shards/
 *_train.jsonl
 *_val.jsonl
 *.tar.gz

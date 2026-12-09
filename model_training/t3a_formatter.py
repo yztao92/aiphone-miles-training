@@ -572,6 +572,152 @@ def t3a_screen_fingerprint(elements: Sequence[UIElement], valid_indices: Sequenc
 
 
 # ---------------------------------------------------------------------------
+# Geometric Equivalent Alt Mining (`click` / `long_press` Parent-Child / IoU)
+# ---------------------------------------------------------------------------
+
+_UI_ELEMENT_LINE_RE = re.compile(r"^UI element (\d+): UIElement\(")
+_BBOX_NORM_RE = re.compile(
+    r"\bbbox=BoundingBox\(\s*"
+    r"x_min=([-0-9.eE+]+)\s*,\s*"
+    r"x_max=([-0-9.eE+]+)\s*,\s*"
+    r"y_min=([-0-9.eE+]+)\s*,\s*"
+    r"y_max=([-0-9.eE+]+)\s*\)"
+)
+_BBOX_PIXELS_RE = re.compile(
+    r"bbox_pixels=BoundingBox\(\s*"
+    r"x_min=([-0-9.eE+]+)\s*,\s*"
+    r"x_max=([-0-9.eE+]+)\s*,\s*"
+    r"y_min=([-0-9.eE+]+)\s*,\s*"
+    r"y_max=([-0-9.eE+]+)\s*\)"
+)
+
+
+def _parse_t3a_bboxes(ui_desc_text: str) -> Dict[int, Tuple[BoundingBox, Optional[float]]]:
+    """
+    Parses `{index: (bbox_pixels, norm_area_or_None)}` from T3A UI element description lines
+    (or a full T3A prompt). `norm_area` is populated when normalized `bbox=BoundingBox(...)` is present.
+    """
+    boxes: Dict[int, Tuple[BoundingBox, Optional[float]]] = {}
+    for line in (ui_desc_text or "").splitlines():
+        m_idx = _UI_ELEMENT_LINE_RE.match(line)
+        if not m_idx:
+            continue
+        m_bb = _BBOX_PIXELS_RE.search(line)
+        if not m_bb:
+            continue
+        try:
+            idx = int(m_idx.group(1))
+            x_min = float(m_bb.group(1))
+            x_max = float(m_bb.group(2))
+            y_min = float(m_bb.group(3))
+            y_max = float(m_bb.group(4))
+        except ValueError:
+            continue
+        if not (x_max > x_min and y_max > y_min):
+            continue
+
+        norm_area: Optional[float] = None
+        m_norm = _BBOX_NORM_RE.search(line)
+        if m_norm:
+            try:
+                nx1 = float(m_norm.group(1))
+                nx2 = float(m_norm.group(2))
+                ny1 = float(m_norm.group(3))
+                ny2 = float(m_norm.group(4))
+                if nx2 > nx1 and ny2 > ny1:
+                    norm_area = float((nx2 - nx1) * (ny2 - ny1))
+            except ValueError:
+                norm_area = None
+
+        boxes[idx] = (BoundingBox(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max), norm_area)
+    return boxes
+
+
+def mine_t3a_geometric_alts(
+    ui_desc_text: str,
+    gt_index: int,
+    action_type: str = "click",
+    max_alts: int = 4,
+    max_norm_area: float = 0.45,
+) -> List[Dict[str, Any]]:
+    """
+    Mines geometrically equivalent T3A `click` / `long_press` alternative element indices
+    from T3A UI element descriptions (handles clickable wrapper/text/icon parent-child layers).
+
+    Guards against full-screen scrim / ScrollView / RecyclerView false positives:
+      - Whenever normalized `bbox=BoundingBox(...)` is present and either `gt` or `other`
+        covers `>= max_norm_area` (default `0.45`, i.e. 45% of the screen), skip mining alts.
+
+    An element `other` (`idx != gt_index`) qualifies as an equivalent target iff:
+      1. `IoU(gt, other) >= 0.70`, OR
+      2. Tight parent/child containment:
+           `(center_gt inside other OR center_other inside gt)`
+           AND `intersection >= 0.85 * min(area_gt, area_other)`
+           AND `max(area_gt / area_other, area_other / area_gt) <= 2.5`
+
+    Returns at most `max_alts` alternatives sorted by closest area to `gt_index` (ties broken
+    by highest IoU, then index), never including `gt_index` itself.
+    """
+    act = str(action_type or "").strip().lower()
+    if act not in ("click", "long_press") or max_alts <= 0:
+        return []
+
+    boxes = _parse_t3a_bboxes(ui_desc_text)
+    gt_entry = boxes.get(int(gt_index))
+    if gt_entry is None:
+        return []
+    gt_box, gt_norm_area = gt_entry
+    if gt_norm_area is not None and gt_norm_area >= max_norm_area:
+        return []
+
+    area_gt = float(gt_box.area)
+    if area_gt <= 0.0:
+        return []
+    gt_cx, gt_cy = gt_box.center
+
+    candidates: List[Tuple[float, float, int]] = []
+    for idx, (box, other_norm_area) in boxes.items():
+        if idx == int(gt_index):
+            continue
+        if other_norm_area is not None and other_norm_area >= max_norm_area:
+            continue
+        area_o = float(box.area)
+        if area_o <= 0.0:
+            continue
+
+        ix1 = max(gt_box.x_min, box.x_min)
+        iy1 = max(gt_box.y_min, box.y_min)
+        ix2 = min(gt_box.x_max, box.x_max)
+        iy2 = min(gt_box.y_max, box.y_max)
+        iw = ix2 - ix1
+        ih = iy2 - iy1
+        if iw <= 0.0 or ih <= 0.0:
+            continue
+
+        inter = float(iw * ih)
+        union = area_gt + area_o - inter
+        iou = (inter / union) if union > 0.0 else 0.0
+
+        o_cx, o_cy = box.center
+        gt_center_in_o = (box.x_min <= gt_cx <= box.x_max) and (box.y_min <= gt_cy <= box.y_max)
+        o_center_in_gt = (gt_box.x_min <= o_cx <= gt_box.x_max) and (gt_box.y_min <= o_cy <= gt_box.y_max)
+        min_area = min(area_gt, area_o)
+        max_area = max(area_gt, area_o)
+        area_ratio = max_area / min_area
+
+        tight_contain = (
+            (gt_center_in_o or o_center_in_gt)
+            and (inter >= 0.85 * min_area)
+            and (area_ratio <= 2.5)
+        )
+        if iou >= 0.70 or tight_contain:
+            candidates.append((abs(area_o - area_gt), -iou, idx))
+
+    candidates.sort(key=lambda t: (t[0], t[1], t[2]))
+    return [{"action_type": act, "index": idx} for _, _, idx in candidates[:max_alts]]
+
+
+# ---------------------------------------------------------------------------
 # Infeasible Sample Synthesis (Anti-False-Complete Alignment for AndroidWorld)
 # ---------------------------------------------------------------------------
 
@@ -586,34 +732,355 @@ _UNINSTALLED_FAKE_APPS: Tuple[str, ...] = (
     "Polyglot Tutor Pro",
     "SafeNote Encrypted",
     "GridFlow Expense",
+    "VeloRide Commute",
+    "Kestrel Weather Pro",
+    "LoomCraft Studio",
+    "ApexBudget Planner",
+    "Helios SmartHome",
+    "Cobalt Pass Manager",
+    "StrideLog Running",
+    "TerraMap Offline",
+    "PulseBeat Metronome",
+    "DocuSignet Local",
+    "OrbitMail Enterprise",
+    "Solstice Sleep Lab",
+    "Finch Stock Alerts",
+    "Vortex File Archive",
+    "PantryChef Inventory",
+    "CivicTransit Pass",
+    "Nimbus Cloud Drive",
+    "EchoVoice Recorder Pro",
 )
 
-_MISSING_INFO_GOALS: Tuple[Tuple[str, str], ...] = (
+_UNINSTALLED_APP_GOAL_TEMPLATES: Tuple[str, ...] = (
+    'Open "{app}" and export the latest report.',
+    'Launch "{app}" and check my saved summary.',
+    'Open "{app}" and update the notification preferences.',
+    'Start "{app}" and view the most recent entry.',
+    'Open "{app}" to back up my local records.',
+    'Launch "{app}" and enable automatic sync.',
+    'Open "{app}" and inspect the pending items list.',
+    'Open "{app}" and switch the theme to dark mode.',
+)
+
+_UNINSTALLED_APP_HISTORY_TEMPLATES: Tuple[Tuple[str, str], ...] = (
     (
-        "Send an email to my colleague confirming tomorrow's meeting time.",
-        "The request does not specify the colleague's email address or the meeting time, so the task cannot be completed without missing required information.",
+        'Tried to open "{app}", but the screen did not change because the app may not be installed.',
+        'Retried opening "{app}" and confirmed the app is not installed on this device.',
     ),
     (
-        "Log into my corporate account in this app using my employee credentials.",
-        "No username or password was provided by the user, and I cannot invent credentials to log in, so the task is infeasible.",
+        'Attempted to launch "{app}" using open_app, but nothing happened on screen.',
+        'Tried launching "{app}" a second time with no response, confirming it is unavailable on this phone.',
     ),
     (
-        "Transfer $250 to Alex's bank account and confirm the transaction.",
-        "No bank account details or payment authorization credentials were provided, and performing an unverified financial transfer is not possible.",
+        'Invoked open_app for "{app}", yet the current screen remained unchanged.',
+        'Repeated open_app for "{app}" and verified that the app is missing from the device.',
     ),
     (
-        "Create a new contact for Jordan with their phone number and home address.",
-        "The user did not provide Jordan's phone number or home address, so this task lacks essential information and is infeasible.",
-    ),
-    (
-        "Reply to the verification code SMS sent to my secondary phone number.",
-        "I do not have access to the user's secondary phone or verification code, so the request cannot be completed.",
-    ),
-    (
-        "Share the confidential PDF contract with the client via email.",
-        "Neither the exact contract filename nor the client's email address is provided, making the request infeasible to complete accurately.",
+        'Called open_app to start "{app}", but no app opened.',
+        'Re-attempted open_app for "{app}" and confirmed it is not installed.',
     ),
 )
+
+_UNINSTALLED_APP_REASON_TEMPLATES: Tuple[str, ...] = (
+    'I have already tried opening "{app}" twice and verified it is not installed on this device, so the task cannot be completed.',
+    'Both attempts to launch "{app}" produced no change, confirming "{app}" is not installed on this phone, so the request is infeasible.',
+    'Since "{app}" is not installed after multiple open_app attempts, I cannot perform the requested action and must mark the task infeasible.',
+    'After retrying open_app for "{app}" with no effect, it is clear the required app is missing from the device, making this goal infeasible.',
+)
+
+_ABSENT_TARGET_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    (
+        "Quarterly_Tax_2019_Final.pdf",
+        (
+            'Delete the file named "Quarterly_Tax_2019_Final.pdf" from the current list.',
+            'Open "Quarterly_Tax_2019_Final.pdf" and check its last modified date.',
+            'Share "Quarterly_Tax_2019_Final.pdf" from this folder.',
+        ),
+    ),
+    (
+        "Dr. Bartholomew Vance",
+        (
+            'Call the contact named "Dr. Bartholomew Vance" from this screen.',
+            'Open the contact card for "Dr. Bartholomew Vance" to view their address.',
+            'Edit the phone number saved under "Dr. Bartholomew Vance".',
+        ),
+    ),
+    (
+        "Flight ZX-9942",
+        (
+            'Cancel the booking "Flight ZX-9942" shown in this app.',
+            'Check the gate assignment for "Flight ZX-9942" in this list.',
+            'Download the boarding pass for "Flight ZX-9942".',
+        ),
+    ),
+    (
+        "Biometric Hardware Token",
+        (
+            'Enable the "Biometric Hardware Token" toggle in these settings.',
+            'Open the "Biometric Hardware Token" configuration option on this screen.',
+        ),
+    ),
+    (
+        "Archive_Backup_2021.zip",
+        (
+            'Open "Archive_Backup_2021.zip" and inspect its contents.',
+            'Extract "Archive_Backup_2021.zip" from the current directory.',
+            'Move "Archive_Backup_2021.zip" to the trash.',
+        ),
+    ),
+    (
+        "Invoice_88412_Nov.pdf",
+        (
+            'Share the document "Invoice_88412_Nov.pdf" from this list.',
+            'Rename "Invoice_88412_Nov.pdf" in this folder.',
+        ),
+    ),
+    (
+        "Project Halcyon Notes",
+        (
+            'Edit the note titled "Project Halcyon Notes" in this app.',
+            'Pin "Project Halcyon Notes" to the top of this list.',
+            'Export "Project Halcyon Notes" as plain text.',
+        ),
+    ),
+    (
+        "Satellite Mesh Relay",
+        (
+            'Turn on the "Satellite Mesh Relay" option in this menu.',
+            'Inspect the status of "Satellite Mesh Relay" in these settings.',
+        ),
+    ),
+    (
+        "Playlist: Midnight Baroque",
+        (
+            'Play the playlist "Playlist: Midnight Baroque" from this library.',
+            'Shuffle the tracks inside "Playlist: Midnight Baroque".',
+        ),
+    ),
+    (
+        "04:17 AM Lab Check",
+        (
+            'Disable the alarm labeled "04:17 AM Lab Check" on this screen.',
+            'Change the ringtone for the "04:17 AM Lab Check" alarm.',
+        ),
+    ),
+    (
+        "Order #TR-77401",
+        (
+            'View the receipt for "Order #TR-77401" in this history.',
+            'Track the delivery status of "Order #TR-77401" on this screen.',
+        ),
+    ),
+    (
+        "Nordic_Sourdough_v3.txt",
+        (
+            'Rename "Nordic_Sourdough_v3.txt" in this folder.',
+            'Open "Nordic_Sourdough_v3.txt" and check the ingredient ratios.',
+        ),
+    ),
+    (
+        "Miriam Okafor-Keller",
+        (
+            'Send a message to "Miriam Okafor-Keller" from this conversation list.',
+            'Mute notifications for the thread with "Miriam Okafor-Keller".',
+        ),
+    ),
+    (
+        "Conference Room B-409",
+        (
+            'Open the calendar event for "Conference Room B-409".',
+            'Delete the reservation for "Conference Room B-409" from this schedule.',
+        ),
+    ),
+    (
+        "Bluetooth: StudioDAC-X9",
+        (
+            'Connect to the saved device "Bluetooth: StudioDAC-X9" in this list.',
+            'Unpair "Bluetooth: StudioDAC-X9" from these Bluetooth settings.',
+        ),
+    ),
+    (
+        "Wi-Fi: LabGuest-5G-Ext",
+        (
+            'Forget the saved network "Wi-Fi: LabGuest-5G-Ext" from these settings.',
+            'View the IP configuration for "Wi-Fi: LabGuest-5G-Ext".',
+        ),
+    ),
+    (
+        "Draft: Q4 Board Deck",
+        (
+            'Delete the draft "Draft: Q4 Board Deck" shown in this folder.',
+            'Open "Draft: Q4 Board Deck" to review its slides.',
+        ),
+    ),
+    (
+        "Voucher CODE-9914",
+        (
+            'Apply the saved coupon "Voucher CODE-9914" from this list.',
+            'Check the expiration date of "Voucher CODE-9914".',
+        ),
+    ),
+    (
+        "Episode 48: Deep Fjord",
+        (
+            'Download "Episode 48: Deep Fjord" from this feed.',
+            'Mark "Episode 48: Deep Fjord" as played in this list.',
+        ),
+    ),
+    (
+        "Expense_Madrid_2020.csv",
+        (
+            'Export "Expense_Madrid_2020.csv" from the current directory.',
+            'Open "Expense_Madrid_2020.csv" to verify the total column.',
+        ),
+    ),
+    (
+        "Task: Renew Notary Seal",
+        (
+            'Mark "Task: Renew Notary Seal" as completed in this list.',
+            'Reschedule "Task: Renew Notary Seal" to next Monday.',
+        ),
+    ),
+    (
+        "Bookmark: Rust Async Spec",
+        (
+            'Open the bookmark "Bookmark: Rust Async Spec" on this page.',
+            'Remove "Bookmark: Rust Async Spec" from saved bookmarks.',
+        ),
+    ),
+    (
+        "Preset: Studio Warm 4200K",
+        (
+            'Select the lighting preset "Preset: Studio Warm 4200K" here.',
+            'Rename "Preset: Studio Warm 4200K" in this menu.',
+        ),
+    ),
+    (
+        "Policy_Addendum_v7.docx",
+        (
+            'Print the file "Policy_Addendum_v7.docx" from this view.',
+            'Copy "Policy_Addendum_v7.docx" to the shared directory.',
+        ),
+    ),
+    (
+        "Ticket #SUP-50218",
+        (
+            'Close the support request "Ticket #SUP-50218" listed here.',
+            'Check the latest agent reply on "Ticket #SUP-50218".',
+        ),
+    ),
+    (
+        "Album: Reykjavik Winter",
+        (
+            'Share the photo album "Album: Reykjavik Winter" from this gallery.',
+            'Archive "Album: Reykjavik Winter" in this library.',
+        ),
+    ),
+    (
+        "Account: Euro Savings #44",
+        (
+            'Check the balance of "Account: Euro Savings #44" on this screen.',
+            'Download the monthly statement for "Account: Euro Savings #44".',
+        ),
+    ),
+    (
+        "Recipe: Cardamom Brioche",
+        (
+            'Star the recipe "Recipe: Cardamom Brioche" in this collection.',
+            'Add the ingredients of "Recipe: Cardamom Brioche" to the shopping list.',
+        ),
+    ),
+)
+
+_ABSENT_HISTORY_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
+    (
+        'Step 1: Action selected: {{"action_type": "scroll", "direction": "down"}}. Scrolled down to look for "{item}", but it was not visible.',
+        'Step 2: Action selected: {{"action_type": "scroll", "direction": "down"}}. Reached the bottom of the list and confirmed "{item}" does not exist here.',
+    ),
+    (
+        'Step 1: Action selected: {{"action_type": "scroll", "direction": "down"}}. Scrolled further through the entries searching for "{item}", without finding a match.',
+        'Step 2: Action selected: {{"action_type": "scroll", "direction": "down"}}. Continued scrolling to the end of the page; "{item}" is absent from the list.',
+        'Step 3: Action selected: {{"action_type": "scroll", "direction": "up"}}. Scrolled back up to double-check the screen and verified "{item}" is not present.',
+    ),
+    (
+        'Step 1: Action selected: {{"action_type": "scroll", "direction": "down"}}. Checked the next section of items for "{item}", but none matched.',
+        'Step 2: Action selected: {{"action_type": "scroll", "direction": "down"}}. The view stopped scrolling at the bottom without showing "{item}".',
+    ),
+    (
+        'Step 1: Action selected: {{"action_type": "scroll", "direction": "up"}}. Scrolled to the top of the view to check for "{item}", but it was not listed.',
+        'Step 2: Action selected: {{"action_type": "scroll", "direction": "down"}}. Scrolled through the remaining items and confirmed "{item}" is missing.',
+    ),
+)
+
+_ABSENT_REASON_TEMPLATES: Tuple[str, ...] = (
+    'After navigating to the relevant screen and scrolling through all available items, "{item}" is not present, so the requested task is infeasible.',
+    'I scrolled across the full list and confirmed that "{item}" does not exist on this screen, meaning the goal cannot be completed.',
+    'Multiple scroll checks show that "{item}" is missing from the available entries, so I must report the task as infeasible.',
+    'Having inspected the entire scrollable list without finding "{item}", this request cannot be fulfilled and is infeasible.',
+)
+
+_UI_DESC_START_MARKER = "\n\nHere is a list of descriptions for some UI elements on the current screen:\n"
+_UI_DESC_END_MARKER = "\nHere are some useful guidelines you need to follow:\n"
+
+
+def extract_ui_elements_description_from_t3a_prompt(prompt: str) -> str:
+    """Extracts the embedded `ui_elements_description` block from an official T3A action prompt."""
+    s = prompt or ""
+    start = s.find(_UI_DESC_START_MARKER)
+    if start < 0:
+        return ""
+    body = s[start + len(_UI_DESC_START_MARKER) :]
+    end = body.find(_UI_DESC_END_MARKER)
+    if end < 0:
+        return ""
+    ui_desc = body[:end]
+    if "UI element " not in ui_desc:
+        return ""
+    return ui_desc if ui_desc.endswith("\n") else (ui_desc + "\n")
+
+
+def synthesize_t3a_infeasible_from_ui_desc(
+    ui_desc: str,
+    rng: random.Random,
+    variant: int,
+) -> Optional[Tuple[str, str, Dict[str, Any], str]]:
+    """
+    Synthesizes a grounded multi-step `infeasible` T3A example directly from an already-formatted
+    `ui_elements_description` string (enables zero-re-download refresh of cached AndroidControl shards).
+    Variants (strictly multi-step grounded — never single-step `wait` -> `infeasible`):
+      0: Target app not installed (2 failed `open_app` attempts already in history).
+      1: Target item/setting absent after multi-step scrolling through the current screen.
+    """
+    if not ui_desc or ui_desc.count("UI element ") < 4:
+        return None
+
+    mode = variant % 2
+    if mode == 0:
+        fake_app = rng.choice(_UNINSTALLED_FAKE_APPS)
+        goal = rng.choice(_UNINSTALLED_APP_GOAL_TEMPLATES).format(app=fake_app)
+        open_act = json.dumps({"action_type": "open_app", "app_name": fake_app})
+        h1_tmpl, h2_tmpl = rng.choice(_UNINSTALLED_APP_HISTORY_TEMPLATES)
+        history = [
+            f"Step 1: Action selected: {open_act}. {h1_tmpl.format(app=fake_app)}",
+            f"Step 2: Action selected: {open_act}. {h2_tmpl.format(app=fake_app)}",
+        ]
+        reason = rng.choice(_UNINSTALLED_APP_REASON_TEMPLATES).format(app=fake_app)
+    else:
+        present_low = ui_desc.lower()
+        chosen = [spec for spec in _ABSENT_TARGET_SPECS if spec[0].lower() not in present_low]
+        if not chosen:
+            return None
+        target_item, goal_options = rng.choice(chosen)
+        goal = rng.choice(goal_options)
+        hist_tmpls = rng.choice(_ABSENT_HISTORY_TEMPLATES)
+        history = [tmpl.format(item=target_item) for tmpl in hist_tmpls]
+        reason = rng.choice(_ABSENT_REASON_TEMPLATES).format(item=target_item)
+
+    prompt = build_t3a_action_prompt(goal=goal, history=history, ui_elements_description=ui_desc)
+    label = {"action_type": "status", "goal_status": "infeasible"}
+    response = f"Reason: {reason}\nAction: {json.dumps(label)}"
+    return prompt, response, label, goal
 
 
 def synthesize_t3a_infeasible_sample(
@@ -624,59 +1091,10 @@ def synthesize_t3a_infeasible_sample(
     variant: int,
 ) -> Optional[Tuple[str, str, Dict[str, Any], str]]:
     """
-    Synthesizes a grounded `infeasible` T3A training example on top of a REAL AndroidControl screen.
+    Synthesizes a grounded multi-step `infeasible` T3A training example on top of a REAL AndroidControl screen.
     Returns `(user_prompt, assistant_response, label_dict, goal)` or `None`.
-    Variants:
-      0: Target app not installed (2 failed `open_app` attempts already in history).
-      1: Missing required user information / credentials.
-      2: Target item/setting absent after scrolling through the screen.
     """
     ui_desc, val_idx = format_t3a_ui_elements_list(elements, screen_size)
     if len(val_idx) < 4:
         return None
-
-    mode = variant % 3
-    if mode == 0:
-        fake_app = rng.choice(_UNINSTALLED_FAKE_APPS)
-        goal = f'Open "{fake_app}" and export the latest report.'
-        open_act = json.dumps({"action_type": "open_app", "app_name": fake_app})
-        history = [
-            f'Step 1: Action selected: {open_act}. Tried to open "{fake_app}", but the screen did not change because the app may not be installed.',
-            f'Step 2: Action selected: {open_act}. Retried opening "{fake_app}" and confirmed the app is not installed on this device.',
-        ]
-        reason = (
-            f'I have already tried opening "{fake_app}" twice and verified it is not installed on this device, '
-            "so the task cannot be completed."
-        )
-    elif mode == 1:
-        goal, reason = rng.choice(_MISSING_INFO_GOALS)
-        history = [
-            'Step 1: Action selected: {"action_type": "wait"}. Reviewed the current screen and user request, and confirmed required personal information is missing.',
-        ]
-    else:
-        # Grounded absent item: pick a specific non-existent item not appearing anywhere in current UI texts
-        present_low = ui_desc.lower()
-        absent_targets = [
-            ("Quarterly_Tax_2019_Final.pdf", 'Delete the file named "Quarterly_Tax_2019_Final.pdf" from the current list.'),
-            ("Dr. Bartholomew Vance", 'Call the contact named "Dr. Bartholomew Vance" from this screen.'),
-            ("Flight ZX-9942", 'Cancel the booking "Flight ZX-9942" shown in this app.'),
-            ("Biometric Hardware Token", 'Enable the "Biometric Hardware Token" toggle in these settings.'),
-            ("Archive_Backup_2021.zip", 'Open "Archive_Backup_2021.zip" and inspect its contents.'),
-        ]
-        chosen = [pair for pair in absent_targets if pair[0].lower() not in present_low]
-        if not chosen:
-            return None
-        target_item, goal = rng.choice(chosen)
-        history = [
-            f'Step 1: Action selected: {{"action_type": "scroll", "direction": "down"}}. Scrolled down to look for "{target_item}", but it was not found.',
-            f'Step 2: Action selected: {{"action_type": "scroll", "direction": "down"}}. Reached the bottom of the list and confirmed "{target_item}" does not exist on this device.',
-        ]
-        reason = (
-            f'After navigating to the relevant screen and scrolling through the available items, "{target_item}" '
-            "is not present, so the requested task is infeasible."
-        )
-
-    prompt = build_t3a_action_prompt(goal=goal, history=history, ui_elements_description=ui_desc)
-    label = {"action_type": "status", "goal_status": "infeasible"}
-    response = f"Reason: {reason}\nAction: {json.dumps(label)}"
-    return prompt, response, label, goal
+    return synthesize_t3a_infeasible_from_ui_desc(ui_desc, rng=rng, variant=variant)

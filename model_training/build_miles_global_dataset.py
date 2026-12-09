@@ -43,19 +43,23 @@ Outputs (`model_training/data/miles_global_v1/`):
 from __future__ import annotations
 
 import argparse
+import ast
 import collections
 import concurrent.futures
 import gzip
 import hashlib
+import io
 import json
 import os
 import random
 import re
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -65,6 +69,11 @@ try:
 except Exception:
     _requests = None
     _HTTPAdapter = None
+
+try:
+    import pyarrow.parquet as _pq
+except Exception:
+    _pq = None
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -82,15 +91,18 @@ from t3a_formatter import (  # noqa: E402
     build_t3a_action_prompt,
     build_t3a_summary_prompt,
     decode_ac_forest_to_t3a_elements,
+    extract_ui_elements_description_from_t3a_prompt,
     find_t3a_input_index,
     format_t3a_ui_elements_list,
     match_point_to_t3a_index,
+    mine_t3a_geometric_alts,
+    synthesize_t3a_infeasible_from_ui_desc,
     synthesize_t3a_infeasible_sample,
     t3a_screen_fingerprint,
     ui_element_short_label,
 )
 
-DEFAULT_OUT_DIR = HERE / "data" / "miles_global_v1"
+DEFAULT_OUT_DIR = HERE / "data" / "miles_global_v2"
 BFCL_DATA_DIR = REPO / "bench" / "global_eval" / "data" / "bfcl_v4"
 TAU2_DOMAINS_DIR = REPO / "bench" / "global_eval" / "vendor" / "tau2-bench" / "data" / "tau2" / "domains"
 
@@ -99,7 +111,16 @@ WHEN2CALL_SFT_URL = "https://huggingface.co/datasets/nvidia/When2Call/resolve/ma
 WHEN2CALL_PREF_URL = "https://huggingface.co/datasets/nvidia/When2Call/resolve/main/train/when2call_train_pref.jsonl"
 APIGEN_MT_URL = "https://huggingface.co/datasets/Salesforce/APIGen-MT-5k/resolve/main/apigen-mt_5k.json"
 XLAM_URL = "https://huggingface.co/datasets/Salesforce/xlam-function-calling-60k/resolve/main/xlam_function_calling_60k.json"
+TOUCAN_PARQUET_URLS: Tuple[Tuple[str, str], ...] = (
+    ("sft_0", "https://huggingface.co/datasets/Agent-Ark/Toucan-1.5M/resolve/main/SFT/train-00000-of-00003.parquet"),
+    ("sft_2", "https://huggingface.co/datasets/Agent-Ark/Toucan-1.5M/resolve/main/SFT/train-00002-of-00003.parquet"),
+)
+TOUCAN_ROWS_API_URL = (
+    "https://datasets-server.huggingface.co/rows"
+    "?dataset=Agent-Ark/Toucan-1.5M&config=SFT&split=train&offset={offset}&length={length}"
+)
 AC_URL_TEMPLATE = "https://storage.googleapis.com/gresearch/android_control/android_control-{shard:05d}-of-00020"
+STALE_T3A_WAIT_MARKER = 'Action selected: {"action_type": "wait"}'
 
 USER_AGENT = "AIPhone-MilesGlobalDatasetBuilder/1.0"
 
@@ -351,6 +372,15 @@ def clean_schema_openai(schema: Any) -> Dict[str, Any]:
         non_null = [str(x) for x in raw_t if str(x).lower() not in ("null", "none")]
         raw_t = non_null[0] if non_null else "string"
 
+    any_of_enum: Optional[List[Any]] = None
+    if raw_t is None and isinstance(schema.get("anyOf"), list):
+        branches = [b for b in schema["anyOf"] if isinstance(b, dict) and str(b.get("type") or "").lower() not in ("null", "none")]
+        if branches:
+            raw_t = branches[0].get("type")
+            consts = [b["const"] for b in branches if "const" in b]
+            if len(consts) == len(branches) and consts:
+                any_of_enum = consts
+
     if raw_t is None:
         raw_t = "object" if isinstance(schema.get("properties"), dict) else "string"
 
@@ -364,6 +394,8 @@ def clean_schema_openai(schema: Any) -> Dict[str, Any]:
 
     if isinstance(schema.get("enum"), list) and schema["enum"]:
         out["enum"] = schema["enum"]
+    elif any_of_enum:
+        out["enum"] = any_of_enum
 
     if "default" in schema and schema["default"] is not None:
         out["default"] = schema["default"]
@@ -493,7 +525,7 @@ def _classify_non_call_behavior(assistant_text: str, tools: Sequence[Dict[str, A
     )
     if any(c in low for c in abstain_cues):
         return "abstain"
-    return "direct" if not is_policy_mt else "abstain"
+    return "direct"
 
 
 # ---------------------------------------------------------------------------
@@ -731,8 +763,9 @@ def _pack_shard_item(
     sft_record: Dict[str, Any],
     rl_records: List[Dict[str, Any]],
     dedup_key: str,
+    dpo_records: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    return {
+    item: Dict[str, Any] = {
         "bucket": bucket,
         "source": source,
         "subtype": subtype,
@@ -741,6 +774,9 @@ def _pack_shard_item(
         "sft": sft_record,
         "rl": rl_records,
     }
+    if dpo_records:
+        item["dpo"] = list(dpo_records)
+    return item
 
 
 # ---------------------------------------------------------------------------
@@ -992,7 +1028,13 @@ def fetch_and_clean_toolace(shard_path: Path, guards: GlobalLeakGuards, force: b
 # ---------------------------------------------------------------------------
 
 
-def _parse_when2call_toolcall_content(content: str, name_map: Dict[str, str], valid_names: Set[str]) -> Optional[List[Dict[str, Any]]]:
+def _parse_when2call_toolcall_content(
+    content: str,
+    name_map: Dict[str, str],
+    valid_names: Set[str],
+    *,
+    allow_unknown: bool = False,
+) -> Optional[List[Dict[str, Any]]]:
     s = (content or "").strip()
     m = re.search(r"<TOOLCALL>\s*(.*?)\s*</TOOLCALL>", s, flags=re.DOTALL | re.IGNORECASE)
     if not m:
@@ -1007,6 +1049,8 @@ def _parse_when2call_toolcall_content(content: str, name_map: Dict[str, str], va
         if not isinstance(it, dict):
             return None
         rname = str(it.get("name") or "").strip()
+        if not rname:
+            return None
         mapped = name_map.get(rname)
         if mapped is None:
             cand = _VALID_FN_CHAR_RE.sub("_", rname)
@@ -1014,13 +1058,17 @@ def _parse_when2call_toolcall_content(content: str, name_map: Dict[str, str], va
             if cand in valid_names:
                 mapped = cand
         if mapped is None or mapped not in valid_names:
-            return None
+            if not allow_unknown:
+                return None
+            mapped = sanitize_fn_name(rname, {})
         raw_args = it.get("arguments", {})
         if isinstance(raw_args, str):
             try:
                 raw_args = json.loads(raw_args) if raw_args.strip() else {}
             except Exception:
                 return None
+        if raw_args is None:
+            raw_args = {}
         if not isinstance(raw_args, dict):
             return None
         calls.append({"name": mapped, "arguments": raw_args})
@@ -1050,7 +1098,8 @@ def convert_when2call_row(
         full_raw_msgs = list(raw_msgs)
 
     user_texts = [str(m.get("content") or "") for m in full_raw_msgs if m.get("role") == "user"]
-    if not user_texts or guards.is_bfcl_leak(user_texts):
+    full_text = "\n".join(str(m.get("content") or "") for m in full_raw_msgs)
+    if not user_texts or guards.is_bfcl_leak(user_texts) or guards.is_tau2_leak(full_text, user_texts):
         return None
 
     # Build OpenAI native messages
@@ -1078,20 +1127,24 @@ def convert_when2call_row(
 
     if parsed_calls:
         oai_calls, _ = _openai_tool_calls_list(parsed_calls, 1)
-        messages.append({"role": "assistant", "content": "", "tool_calls": oai_calls})
+        chosen_msg: Dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": oai_calls}
+        messages.append(chosen_msg)
         beh = "call"
         subtype = "when2call_parallel" if len(parsed_calls) >= 2 else "when2call_call"
         asst_txt = ""
     else:
         if "<toolcall>" in last_content.lower():
             return None  # Malformed or hallucinated tool call
-        messages.append({"role": "assistant", "content": last_content})
+        chosen_msg = {"role": "assistant", "content": last_content}
+        messages.append(chosen_msg)
         beh = _classify_non_call_behavior(last_content, tools, is_policy_mt=False)
         subtype = f"when2call_{beh}"
         asst_txt = last_content
         parsed_calls = []
 
-    group_key = f"w2c_{row_id}"
+    # Prompt-level group_key ensures identical prompts across pref/sft/DPO stay on the same split side
+    prompt_sig = _sha1_hex(_norm_leak_text(user_texts[-1]) + "|" + ",".join(sorted(valid_names)))[:12]
+    group_key = f"w2c_{prompt_sig}"
     rl_rec = _make_rl_tool_record(
         prompt_messages=prompt_snapshot,
         expected_behavior=beh,
@@ -1105,6 +1158,47 @@ def convert_when2call_row(
     )
     if rl_rec is None:
         return None
+
+    # Preserve preference pair (chosen, rejected) for DPO when `rejected_response` is present
+    dpo_recs: List[Dict[str, Any]] = []
+    if is_pref:
+        rejected = row.get("rejected_response")
+        if isinstance(rejected, dict) and rejected.get("role") == "assistant":
+            rej_content = str(rejected.get("content") or "").strip()
+            if rej_content:
+                rej_msg: Optional[Dict[str, Any]] = None
+                rej_beh = "direct"
+                if "<toolcall>" in rej_content.lower():
+                    rej_calls = _parse_when2call_toolcall_content(
+                        rej_content, name_map, valid_names, allow_unknown=True
+                    )
+                    if rej_calls:
+                        oai_rej, _ = _openai_tool_calls_list(rej_calls, 1)
+                        rej_msg = {"role": "assistant", "content": "", "tool_calls": oai_rej}
+                        rej_beh = "call"
+                else:
+                    rej_msg = {"role": "assistant", "content": rej_content}
+                    rej_beh = _classify_non_call_behavior(rej_content, tools, is_policy_mt=False)
+
+                if rej_msg is not None and rej_msg != chosen_msg:
+                    dpo_rec: Dict[str, Any] = {
+                        "prompt": prompt_snapshot,
+                        "chosen": [chosen_msg],
+                        "rejected": [rej_msg],
+                        "metadata": {
+                            "tools": tools if tools else None,
+                            "task_type": "tool_call",
+                            "bucket": "tool_call",
+                            "source": "when2call",
+                            "subtype": f"when2call_dpo_{beh}_vs_{rej_beh}",
+                            "chosen_behavior": beh,
+                            "rejected_behavior": rej_beh,
+                            "group_key": group_key,
+                        },
+                    }
+                    if tools:
+                        dpo_rec["tools"] = tools
+                    dpo_recs.append(dpo_rec)
 
     sft_rec = {
         "messages": messages,
@@ -1126,36 +1220,68 @@ def convert_when2call_row(
         sft_record=sft_rec,
         rl_records=[rl_rec],
         dedup_key=dedup_key,
+        dpo_records=dpo_recs,
     )
 
 
 def fetch_and_clean_when2call(shard_path: Path, guards: GlobalLeakGuards, force: bool = False) -> List[Dict[str, Any]]:
     if shard_path.is_file() and not force:
         rows = _read_jsonl(shard_path)
-        print(f"[when2call] loaded cached {len(rows)} rows from {shard_path.name}", flush=True)
-        return rows
+        dpo_cnt = sum(len(x.get("dpo") or []) for x in rows)
+        if dpo_cnt > 0:
+            print(f"[when2call] loaded cached {len(rows)} rows ({dpo_cnt} dpo pairs) from {shard_path.name}", flush=True)
+            return rows
+        print(f"[when2call] cached {shard_path.name} has 0 dpo pairs; re-fetching fresh ...", flush=True)
 
     print("[when2call] downloading nvidia/When2Call pref + sft ...", flush=True)
     pref_bytes = _http_get_bytes(WHEN2CALL_PREF_URL, timeout=180)
     sft_bytes = _http_get_bytes(WHEN2CALL_SFT_URL, timeout=180)
 
     cleaned: List[Dict[str, Any]] = []
-    seen_prompt: Set[str] = set()
+    by_dk: Dict[str, Dict[str, Any]] = {}
+    seen_dpo: Set[str] = set()
     leaks = 0
 
-    # Process `pref` first (contains 3,000 tool-call + 6,000 abstain/clarify)
+    def _dpo_sig(d: Dict[str, Any]) -> str:
+        return _sha1_hex(
+            json.dumps(
+                {"p": d.get("prompt"), "c": d.get("chosen"), "r": d.get("rejected")},
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+        )
+
+    # Process `pref` first (contains tool-call + abstain/clarify + DPO preference pairs)
     pref_lines = [ln for ln in pref_bytes.decode("utf-8").splitlines() if ln.strip()]
     for i, ln in enumerate(pref_lines):
         row = json.loads(ln)
         item = convert_when2call_row(row, f"pref_{i}", guards, is_pref=True)
         if item is None:
             ut = [str(m.get("content") or "") for m in (row.get("messages") or []) if m.get("role") == "user"]
-            if ut and guards.is_bfcl_leak(ut):
+            if ut and (guards.is_bfcl_leak(ut) or guards.is_tau2_leak("\n".join(ut), ut)):
                 leaks += 1
             continue
-        if item["dedup_key"] in seen_prompt:
+        dk = item["dedup_key"]
+        if dk in by_dk:
+            # Merge any additional unique DPO contrast pairs onto existing item without duplicating SFT/RL
+            existing = by_dk[dk]
+            for drec in (item.get("dpo") or []):
+                sig = _dpo_sig(drec)
+                if sig not in seen_dpo:
+                    seen_dpo.add(sig)
+                    existing.setdefault("dpo", []).append(drec)
             continue
-        seen_prompt.add(item["dedup_key"])
+        kept_dpo: List[Dict[str, Any]] = []
+        for drec in (item.get("dpo") or []):
+            sig = _dpo_sig(drec)
+            if sig not in seen_dpo:
+                seen_dpo.add(sig)
+                kept_dpo.append(drec)
+        if kept_dpo:
+            item["dpo"] = kept_dpo
+        else:
+            item.pop("dpo", None)
+        by_dk[dk] = item
         cleaned.append(item)
 
     # Process `sft` (abstain/clarify)
@@ -1165,22 +1291,528 @@ def fetch_and_clean_when2call(shard_path: Path, guards: GlobalLeakGuards, force:
         item = convert_when2call_row(row, f"sft_{i}", guards, is_pref=False)
         if item is None:
             ut = [str(m.get("content") or "") for m in (row.get("messages") or []) if m.get("role") == "user"]
-            if ut and guards.is_bfcl_leak(ut):
+            if ut and (guards.is_bfcl_leak(ut) or guards.is_tau2_leak("\n".join(ut), ut)):
                 leaks += 1
             continue
-        if item["dedup_key"] in seen_prompt:
+        dk = item["dedup_key"]
+        if dk in by_dk:
             continue
-        seen_prompt.add(item["dedup_key"])
+        by_dk[dk] = item
         cleaned.append(item)
 
     _atomic_write_jsonl(shard_path, cleaned)
     sub_counts = collections.Counter(x["subtype"] for x in cleaned)
+    dpo_total = sum(len(x.get("dpo") or []) for x in cleaned)
     print(
         f"[when2call] pref={len(pref_lines)} sft={len(sft_lines)} cleaned={len(cleaned)} "
-        f"bfcl_leaks_blocked={leaks} subtypes={dict(sub_counts)}",
+        f"dpo_pairs={dpo_total} leaks_blocked={leaks} subtypes={dict(sub_counts)}",
         flush=True,
     )
     return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Pool 2b: Agent-Ark/Toucan-1.5M (Real MCP Parallel + Multi-Turn + Error Recovery)
+# ---------------------------------------------------------------------------
+
+_TOOL_ERROR_CUES: Tuple[str, ...] = (
+    '"error"',
+    '"iserror": true',
+    '"is_error": true',
+    '"success": false',
+    "error:",
+    "traceback (most recent call last)",
+    "http error",
+    "status code: 4",
+    "status code: 5",
+    "404 not found",
+    "400 bad request",
+    "500 internal server error",
+    "failed to ",
+    "invalid parameter",
+    "missing required",
+    "validation error",
+    "timed out",
+    "timeout",
+)
+
+
+def _is_tool_error_observation(content: str) -> bool:
+    low = (content or "").strip().lower()
+    if not low:
+        return False
+    if low.startswith(("error", "exception", "failed")):
+        return True
+    return any(cue in low for cue in _TOOL_ERROR_CUES)
+
+
+def _parse_json_or_literal(val: Any) -> Any:
+    if not isinstance(val, str):
+        return val
+    s = val.strip()
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except Exception:
+        pass
+    try:
+        return ast.literal_eval(s)
+    except Exception:
+        return None
+
+
+def _parse_toucan_call_payload(
+    raw_val: Any,
+    name_map: Dict[str, str],
+    valid_names: Set[str],
+) -> Optional[Dict[str, Any]]:
+    obj = _parse_json_or_literal(raw_val) if isinstance(raw_val, str) else raw_val
+    if not isinstance(obj, dict):
+        return None
+    if isinstance(obj.get("function"), dict):
+        obj = obj["function"]
+    rname = str(obj.get("name") or "").strip()
+    if not rname:
+        return None
+    mapped = name_map.get(rname)
+    if mapped is None:
+        cand = _VALID_FN_CHAR_RE.sub("_", rname)
+        cand = re.sub(r"_+", "_", cand).strip("_")
+        if cand in valid_names:
+            mapped = cand
+    if mapped is None or mapped not in valid_names:
+        return None
+    raw_args = obj.get("arguments", obj.get("parameters", {}))
+    if isinstance(raw_args, str):
+        parsed_args = _parse_json_or_literal(raw_args) if raw_args.strip() else {}
+        if not isinstance(parsed_args, dict):
+            return None
+        raw_args = parsed_args
+    elif raw_args is None:
+        raw_args = {}
+    if not isinstance(raw_args, dict):
+        return None
+    return {"name": mapped, "arguments": raw_args}
+
+
+def convert_toucan_row(
+    row: Dict[str, Any],
+    row_id: str,
+    guards: GlobalLeakGuards,
+) -> Optional[Dict[str, Any]]:
+    """
+    Converts one `Agent-Ark/Toucan-1.5M` MCP trajectory row (supporting both `SFT` schema
+    `tools` + `role="tool_call"`/`"tool_response"` and `Kimi-K2`/`Qwen3` schema
+    `available_tools` + `function_call`/`tool_calls` + `role="function"`/`"tool"`).
+    """
+    subset_name = str(row.get("subset_name") or "").strip().lower()
+    if subset_name == "irrelevant":
+        return None
+
+    raw_tools = row.get("tools")
+    if raw_tools is None:
+        raw_tools = row.get("available_tools")
+    if isinstance(raw_tools, str):
+        raw_tools = _parse_json_or_literal(raw_tools)
+    if not isinstance(raw_tools, list) or not raw_tools:
+        return None
+    tools, name_map = sanitize_openai_tools(raw_tools)
+    valid_names = set(name_map.values())
+    if not tools or not valid_names:
+        return None
+
+    raw_msgs = row.get("messages")
+    if isinstance(raw_msgs, str):
+        raw_msgs = _parse_json_or_literal(raw_msgs)
+    if not isinstance(raw_msgs, list) or len(raw_msgs) < 3:
+        return None
+
+    user_texts = [
+        str(m.get("content") or "").strip()
+        for m in raw_msgs
+        if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "user"
+    ]
+    user_texts = [u for u in user_texts if u]
+    if not user_texts:
+        return None
+    if user_texts[0].startswith("<!--") or is_dangerous_goal(user_texts[0]):
+        return None
+
+    full_text = "\n".join(str(m.get("content") or "") for m in raw_msgs if isinstance(m, dict))
+    if guards.is_bfcl_leak(user_texts) or guards.is_tau2_leak(full_text, user_texts):
+        return None
+
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": GENERIC_TOOL_SYSTEM_PROMPT}]
+    rl_candidates: List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]] = []
+
+    call_id_counter = 1
+    pending_calls: List[Tuple[str, str]] = []
+    tool_rounds = 0
+    user_turns = 0
+    max_parallel = 0
+    prev_round_had_error = False
+    has_error_recovery = False
+
+    def _is_call_msg(m: Any) -> bool:
+        if not isinstance(m, dict):
+            return False
+        r = str(m.get("role") or "").strip().lower()
+        if r == "tool_call":
+            return True
+        if r == "assistant" and (m.get("function_call") is not None or bool(m.get("tool_calls"))):
+            return True
+        return False
+
+    n_raw = len(raw_msgs)
+    i = 0
+    while i < n_raw:
+        m = raw_msgs[i]
+        if not isinstance(m, dict):
+            i += 1
+            continue
+        role_raw = str(m.get("role") or "").strip().lower()
+
+        if role_raw == "system":
+            i += 1
+            continue
+
+        if role_raw == "user":
+            if pending_calls:
+                return None
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                user_turns += 1
+                messages.append({"role": "user", "content": txt})
+                prev_round_had_error = False
+            i += 1
+            continue
+
+        if _is_call_msg(m):
+            if pending_calls or len(messages) < 2 or messages[-1]["role"] not in ("user", "tool"):
+                return None
+            batch_calls: List[Dict[str, Any]] = []
+            while i < n_raw and _is_call_msg(raw_msgs[i]):
+                cm = raw_msgs[i]
+                cr = str(cm.get("role") or "").strip().lower()
+                if cr == "tool_call":
+                    parsed = _parse_toucan_call_payload(cm.get("content"), name_map, valid_names)
+                    if parsed is None:
+                        return None
+                    batch_calls.append(parsed)
+                else:
+                    if cm.get("function_call") is not None:
+                        parsed = _parse_toucan_call_payload(cm.get("function_call"), name_map, valid_names)
+                        if parsed is None:
+                            return None
+                        batch_calls.append(parsed)
+                    if isinstance(cm.get("tool_calls"), list):
+                        for tc_raw in cm["tool_calls"]:
+                            parsed = _parse_toucan_call_payload(tc_raw, name_map, valid_names)
+                            if parsed is None:
+                                return None
+                            batch_calls.append(parsed)
+                i += 1
+
+            if not batch_calls:
+                return None
+
+            tool_rounds += 1
+            max_parallel = max(max_parallel, len(batch_calls))
+            is_recovery_turn = prev_round_had_error
+            if is_recovery_turn:
+                has_error_recovery = True
+            prev_round_had_error = False
+
+            rl_candidates.append((list(messages), batch_calls, is_recovery_turn))
+            oai_calls, call_id_counter = _openai_tool_calls_list(batch_calls, call_id_counter)
+            pending_calls.extend((tc["id"], tc["function"]["name"]) for tc in oai_calls)
+            messages.append({"role": "assistant", "content": "", "tool_calls": oai_calls})
+            continue
+
+        if role_raw in ("tool_response", "tool", "function"):
+            if not pending_calls:
+                return None
+            cid, api_name = pending_calls.pop(0)
+            raw_obs = m.get("content")
+            if isinstance(raw_obs, (dict, list)):
+                obs_str = json.dumps(raw_obs, ensure_ascii=False)
+            else:
+                obs_str = str(raw_obs if raw_obs is not None else "")
+            if _is_tool_error_observation(obs_str):
+                prev_round_had_error = True
+            if len(obs_str) > 4000:
+                obs_str = obs_str[:4000] + "... [truncated]"
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "name": api_name,
+                    "content": obs_str,
+                }
+            )
+            i += 1
+            continue
+
+        if role_raw == "assistant":
+            # If immediately followed by a tool_call message, merge/drop chatty planning preamble
+            # so tool_calls directly follow `user`/`tool` (matching BFCL/ToolACE/APIGen-MT parity
+            # and preventing plan-leakage into RL prompts).
+            if i + 1 < n_raw and _is_call_msg(raw_msgs[i + 1]):
+                i += 1
+                continue
+            if pending_calls:
+                return None
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                if len(txt) > 6000:
+                    txt = txt[:6000] + "... [truncated]"
+                messages.append({"role": "assistant", "content": txt})
+            i += 1
+            continue
+
+        i += 1
+
+    if pending_calls or tool_rounds == 0 or len(messages) < 4 or messages[-1]["role"] != "assistant":
+        return None
+    if not rl_candidates:
+        return None
+
+    # Keep serialized context well within 8k-16k training window
+    total_chars = len(json.dumps(messages, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False))
+    if total_chars > 28000:
+        return None
+
+    is_multi_turn = (tool_rounds >= 2) or (user_turns >= 2)
+    bucket = "multi_turn" if is_multi_turn else "tool_call"
+    if is_multi_turn:
+        if has_error_recovery:
+            subtype = "toucan_mt_error_recovery"
+        elif max_parallel >= 2:
+            subtype = "toucan_mt_parallel"
+        else:
+            subtype = "toucan_mt"
+    else:
+        subtype = "toucan_parallel" if max_parallel >= 2 else "toucan_single"
+
+    group_key = f"toucan_{row_id}"
+
+    # Select up to 3 high-value RL decision turns: prioritize parallel calls + error-recovery turns
+    selected_idx: List[int] = []
+    for idx_c, (_, tcs, is_rec) in enumerate(rl_candidates):
+        if len(tcs) >= 2 and idx_c not in selected_idx:
+            selected_idx.append(idx_c)
+            if len(selected_idx) >= 2:
+                break
+    for idx_c, (_, _, is_rec) in enumerate(rl_candidates):
+        if is_rec and idx_c not in selected_idx and len(selected_idx) < 3:
+            selected_idx.append(idx_c)
+    for idx_c in (0, len(rl_candidates) - 1):
+        if idx_c not in selected_idx and len(selected_idx) < (3 if is_multi_turn else 1):
+            selected_idx.append(idx_c)
+    selected_idx.sort()
+
+    rl_recs: List[Dict[str, Any]] = []
+    for idx_c in selected_idx:
+        prompt_snap, tcs, is_rec = rl_candidates[idx_c]
+        if len(tcs) >= 2:
+            rl_sub = "toucan_parallel_call"
+        elif is_rec:
+            rl_sub = "toucan_error_recovery_call"
+        elif is_multi_turn:
+            rl_sub = "toucan_mt_call"
+        else:
+            rl_sub = "toucan_single_call"
+        rec = _make_rl_tool_record(
+            prompt_messages=prompt_snap,
+            expected_behavior="call",
+            tool_calls=tcs,
+            assistant_text="",
+            tools=tools,
+            bucket=bucket,
+            source="toucan",
+            subtype=rl_sub,
+            group_key=group_key,
+        )
+        if rec is not None:
+            rl_recs.append(rec)
+
+    if not rl_recs:
+        return None
+
+    sft_rec = {
+        "messages": messages,
+        "metadata": {
+            "tools": tools,
+            "task_type": "tool_call",
+            "bucket": bucket,
+            "source": "toucan",
+            "subtype": subtype,
+            "group_key": group_key,
+            "has_error_recovery": has_error_recovery,
+            "max_parallel": max_parallel,
+            "tool_rounds": tool_rounds,
+        },
+    }
+    dedup_key = _sha1_hex("toucan|" + _norm_leak_text(user_texts[0]) + "|" + ",".join(sorted(valid_names)))
+    return _pack_shard_item(
+        bucket=bucket,
+        source="toucan",
+        subtype=subtype,
+        group_key=group_key,
+        sft_record=sft_rec,
+        rl_records=rl_recs,
+        dedup_key=dedup_key,
+    )
+
+
+def _iter_toucan_raw_rows(max_scan_per_shard: int = 35000) -> Iterable[Tuple[str, Dict[str, Any]]]:
+    """
+    Streams rows from public `Agent-Ark/Toucan-1.5M` (`SFT` Parquet shards via `pyarrow` when
+    available, or falls back to HuggingFace Datasets Server REST API with zero extra deps).
+    """
+    if _pq is not None:
+        for tag, url in TOUCAN_PARQUET_URLS:
+            print(f"[toucan] downloading {tag} parquet ({url.rsplit('/', 1)[-1]}) ...", flush=True)
+            raw_bytes = _http_get_bytes(url, timeout=300)
+            pf = _pq.ParquetFile(io.BytesIO(raw_bytes))
+            cols = [c for c in ("uuid", "subset_name", "question", "tools", "available_tools", "messages") if c in pf.schema.names]
+            yielded = 0
+            for batch in pf.iter_batches(batch_size=1024, columns=cols):
+                for row in batch.to_pylist():
+                    rid = str(row.get("uuid") or f"{tag}_{yielded}")[:24]
+                    yield rid, row
+                    yielded += 1
+                    if max_scan_per_shard > 0 and yielded >= max_scan_per_shard:
+                        break
+                if max_scan_per_shard > 0 and yielded >= max_scan_per_shard:
+                    break
+        return
+
+    # Pure-Python REST fallback via HuggingFace datasets-server (samples both single-turn & multi-turn ranges)
+    print("[toucan] pyarrow not installed; streaming via HuggingFace datasets-server REST API ...", flush=True)
+    ranges = [
+        (0, 8000),       # single-turn-original (high parallel + error recovery)
+        (90000, 118000), # multi-turn (multi-round + parallel + error recovery)
+    ]
+    for start_off, end_off in ranges:
+        for off in range(start_off, end_off, 100):
+            url = TOUCAN_ROWS_API_URL.format(offset=off, length=100)
+            try:
+                data = json.loads(_http_get_bytes(url, timeout=60).decode("utf-8"))
+            except Exception as e:
+                print(f"[toucan] REST stop at offset={off}: {e}", flush=True)
+                break
+            rows = data.get("rows") or []
+            if not rows:
+                break
+            for ent in rows:
+                r = ent.get("row")
+                if isinstance(r, dict):
+                    rid = str(r.get("uuid") or f"rest_{ent.get('row_idx', off)}")[:24]
+                    yield rid, r
+
+
+def fetch_and_clean_toucan(
+    shard_path: Path,
+    guards: GlobalLeakGuards,
+    max_rows: int = 10000,
+    force: bool = False,
+) -> List[Dict[str, Any]]:
+    if shard_path.is_file() and not force:
+        rows = _read_jsonl(shard_path)
+        print(f"[toucan] loaded cached {len(rows)} rows from {shard_path.name}", flush=True)
+        return rows
+
+    target_b1_total = max(1, int(round(max_rows * 0.45)))
+    target_b1_par = int(round(target_b1_total * 0.90))
+    target_b1_single = max(0, target_b1_total - target_b1_par)
+
+    target_b2_total = max(1, max_rows - target_b1_total)
+    target_b2_err = int(round(target_b2_total * 0.30))
+    target_b2_par = int(round(target_b2_total * 0.40))
+    target_b2_mt = max(0, target_b2_total - target_b2_err - target_b2_par)
+
+    pools: Dict[str, List[Dict[str, Any]]] = {
+        "toucan_parallel": [],
+        "toucan_single": [],
+        "toucan_mt_error_recovery": [],
+        "toucan_mt_parallel": [],
+        "toucan_mt": [],
+    }
+    caps: Dict[str, int] = {
+        "toucan_parallel": int(target_b1_par * 1.4) + 200,
+        "toucan_single": int(target_b1_single * 1.4) + 200,
+        "toucan_mt_error_recovery": int(target_b2_err * 1.5) + 300,
+        "toucan_mt_parallel": int(target_b2_par * 1.4) + 300,
+        "toucan_mt": int(target_b2_mt * 1.4) + 300,
+    }
+
+    seen: Set[str] = set()
+    scanned = 0
+    leaks = 0
+    for rid, row in _iter_toucan_raw_rows(max_scan_per_shard=45000):
+        scanned += 1
+        item = convert_toucan_row(row, rid, guards)
+        if item is None:
+            raw_msgs = row.get("messages")
+            if isinstance(raw_msgs, str):
+                raw_msgs = _parse_json_or_literal(raw_msgs)
+            if isinstance(raw_msgs, list):
+                ut = [str(m.get("content") or "") for m in raw_msgs if isinstance(m, dict) and m.get("role") == "user"]
+                if ut and (guards.is_bfcl_leak(ut) or guards.is_tau2_leak("\n".join(ut), ut)):
+                    leaks += 1
+            continue
+        dk = item["dedup_key"]
+        if dk in seen:
+            continue
+        sub = item["subtype"]
+        if sub in pools and len(pools[sub]) < caps[sub]:
+            seen.add(dk)
+            pools[sub].append(item)
+
+        if all(len(pools[k]) >= caps[k] for k in caps):
+            break
+
+    rng = random.Random(2026)
+    for k in pools:
+        rng.shuffle(pools[k])
+
+    selected: List[Dict[str, Any]] = []
+    # Bucket 1: prioritize parallel, backfill with single if needed
+    b1_sel = pools["toucan_parallel"][:target_b1_par]
+    b1_rem = target_b1_total - len(b1_sel)
+    if b1_rem > 0:
+        b1_sel.extend(pools["toucan_parallel"][target_b1_par : target_b1_par + max(0, b1_rem - target_b1_single)])
+        b1_rem = target_b1_total - len(b1_sel)
+        if b1_rem > 0:
+            b1_sel.extend(pools["toucan_single"][:b1_rem])
+    selected.extend(b1_sel)
+
+    # Bucket 2: prioritize error-recovery & parallel MT, then standard MT
+    b2_sel: List[Dict[str, Any]] = []
+    b2_sel.extend(pools["toucan_mt_error_recovery"][:target_b2_err])
+    b2_sel.extend(pools["toucan_mt_parallel"][:target_b2_par])
+    b2_sel.extend(pools["toucan_mt"][:target_b2_mt])
+    if len(b2_sel) < target_b2_total:
+        extras = (
+            pools["toucan_mt_error_recovery"][target_b2_err:]
+            + pools["toucan_mt_parallel"][target_b2_par:]
+            + pools["toucan_mt"][target_b2_mt:]
+        )
+        rng.shuffle(extras)
+        b2_sel.extend(extras[: target_b2_total - len(b2_sel)])
+    selected.extend(b2_sel[:target_b2_total])
+
+    _atomic_write_jsonl(shard_path, selected)
+    sub_counts = collections.Counter(x["subtype"] for x in selected)
+    rl_total = sum(len(x.get("rl") or []) for x in selected)
+    print(
+        f"[toucan] scanned={scanned} selected={len(selected)} rl_turns={rl_total} "
+        f"leaks_blocked={leaks} subtypes={dict(sub_counts)}",
+        flush=True,
+    )
+    return selected
 
 
 # ---------------------------------------------------------------------------
@@ -1525,11 +2157,61 @@ def convert_apigen_mt_row(
     )
 
 
+def _sanitize_cached_apigen_mt_item(item: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """
+    Re-classifies any legacy `apigen_mt_abstain` RL turns in a cached shard using the fixed
+    `_classify_non_call_behavior` so 0 routine confirmations remain mislabeled as `abstain`.
+    Returns `(sanitized_item, fixed_count)`.
+    """
+    if item.get("source") != "apigen_mt":
+        return item, 0
+    rl_list = item.get("rl") or []
+    sft_msgs = (item.get("sft") or {}).get("messages") or []
+    tools = ((item.get("sft") or {}).get("metadata") or {}).get("tools") or []
+    fixed = 0
+    new_rl: List[Dict[str, Any]] = []
+    for r in rl_list:
+        lbl = r.get("label") or {}
+        if lbl.get("expected_behavior") == "abstain":
+            p_len = len(r.get("prompt") or [])
+            asst_txt = ""
+            if p_len < len(sft_msgs) and isinstance(sft_msgs[p_len], dict) and sft_msgs[p_len].get("role") == "assistant":
+                asst_txt = str(sft_msgs[p_len].get("content") or "")
+            new_beh = _classify_non_call_behavior(asst_txt, tools, is_policy_mt=True)
+            if new_beh == "direct":
+                # Drop mislabeled routine confirmation from RL abstain pool
+                fixed += 1
+                continue
+            if new_beh == "clarify":
+                r2 = dict(r)
+                r2["label"] = dict(lbl, expected_behavior="clarify")
+                r2["metadata"] = dict(r.get("metadata") or {}, subtype="apigen_mt_clarify")
+                new_rl.append(r2)
+                fixed += 1
+                continue
+        new_rl.append(r)
+    if fixed == 0:
+        return item, 0
+    out = dict(item)
+    out["rl"] = new_rl
+    return out, fixed
+
+
 def fetch_and_clean_apigen_mt(shard_path: Path, guards: GlobalLeakGuards, force: bool = False) -> List[Dict[str, Any]]:
     if shard_path.is_file() and not force:
         rows = _read_jsonl(shard_path)
-        print(f"[apigen_mt] loaded cached {len(rows)} rows from {shard_path.name}", flush=True)
-        return rows
+        fixed_total = 0
+        cleaned_cached: List[Dict[str, Any]] = []
+        for it in rows:
+            it2, fx = _sanitize_cached_apigen_mt_item(it)
+            fixed_total += fx
+            cleaned_cached.append(it2)
+        print(
+            f"[apigen_mt] loaded cached {len(cleaned_cached)} rows from {shard_path.name} "
+            f"(reclassified_stale_abstain={fixed_total})",
+            flush=True,
+        )
+        return cleaned_cached
 
     print("[apigen_mt] downloading Salesforce/APIGen-MT-5k apigen-mt_5k.json ...", flush=True)
     raw_bytes = _http_get_bytes(APIGEN_MT_URL, timeout=180)
@@ -1670,6 +2352,7 @@ def _package_t3a_step_item(
     pkg: str,
     dedup_key: str,
     task_type: str = "android_t3a",
+    acceptable_alts: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     prompt_c = (prompt or "").strip()
     resp_c = (response or "").strip()
@@ -1693,6 +2376,8 @@ def _package_t3a_step_item(
     if task_type == "android_t3a":
         metadata["valid_indices"] = valid_indices
         metadata["must_not_complete"] = must_not_complete
+        if acceptable_alts is not None:
+            metadata["acceptable_alts"] = acceptable_alts
 
     chk = score_miles_sample(resp_c, label, metadata)
     if chk["score"] < 0.999:
@@ -1726,7 +2411,7 @@ def extract_android_control_t3a_episode(
     episode_key: str,
     rng: random.Random,
     terminal_keep_prob: float = 0.22,
-    infeasible_prob: float = 0.35,
+    infeasible_prob: float = 0.08,
     summary_prob: float = 0.14,
 ) -> List[Dict[str, Any]]:
     """
@@ -1842,6 +2527,11 @@ def extract_android_control_t3a_episode(
         response = f"Reason: {reason}\nAction: {action_json_str}"
 
         dedup_key = _sha1_hex(f"t3a|{goal}|{fp_cur}|{action_json_str}")
+        alts: Optional[List[Dict[str, Any]]] = None
+        if action_dict["action_type"] in ("click", "long_press"):
+            raw_alts = mine_t3a_geometric_alts(ui_desc, int(action_dict["index"]), action_type=action_dict["action_type"])
+            valid_set = set(valid_indices)
+            alts = [a for a in raw_alts if a["index"] in valid_set] if valid_set else raw_alts
         item = _package_t3a_step_item(
             prompt=prompt,
             response=response,
@@ -1853,6 +2543,7 @@ def extract_android_control_t3a_episode(
             pkg=pkg_cur,
             dedup_key=dedup_key,
             task_type="android_t3a",
+            acceptable_alts=alts,
         )
         if item is not None:
             out.append(item)
@@ -1935,6 +2626,9 @@ def extract_android_control_t3a_episode(
                 task_type="android_t3a",
             )
             if inf_item is not None:
+                inf_item["sft"]["metadata"]["infeasible_pool_version"] = "v2"
+                for r in inf_item["rl"]:
+                    r["metadata"]["infeasible_pool_version"] = "v2"
                 out.append(inf_item)
 
     return out
@@ -2049,11 +2743,11 @@ def _stratified_sample_items(items: Sequence[Dict[str, Any]], target_n: int, rng
 
 def _balance_bucket1_call_vs_align(
     items: Sequence[Dict[str, Any]],
-    call_share: float = 0.65,
+    call_share: float = 0.68,
     rng: Optional[random.Random] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Ensures Bucket 1 maintains ~65% valid tool-calling vs ~35% abstention/clarification
+    Ensures Bucket 1 maintains >=65% valid tool-calling (~68% target) vs <=35% abstention/clarification/direct
     so abundant When2Call refusals never trigger over-refusal on BFCL live_relevance.
     """
     rng = rng or random.Random(42)
@@ -2112,31 +2806,72 @@ def _prompt_fingerprint(rec: Dict[str, Any], is_sft: bool) -> str:
     return _sha1_hex(json.dumps(rec.get("prompt") or [], sort_keys=True, ensure_ascii=False))
 
 
+def _record_group_key(rec: Dict[str, Any], is_sft: bool) -> str:
+    return str((rec.get("metadata") or {}).get("group_key") or _prompt_fingerprint(rec, is_sft))
+
+
+def _assign_unified_val_groups(
+    record_sets: Sequence[Tuple[Sequence[Dict[str, Any]], bool]],
+    val_ratio: float,
+    seed: int,
+) -> Set[str]:
+    """
+    Assigns every `group_key` across SFT, RL, and DPO to train or val ONCE (stratified by
+    bucket & source) so no group can ever leak across train/val boundaries of different splits.
+    """
+    group_meta: Dict[str, str] = {}
+    for recs, is_sft in record_sets:
+        for r in recs:
+            gk = _record_group_key(r, is_sft)
+            if gk not in group_meta:
+                meta = r.get("metadata") or {}
+                bkt = str(meta.get("bucket") or "other")
+                src = str(meta.get("source") or "other")
+                group_meta[gk] = f"{bkt}|{src}"
+
+    by_stratum: Dict[str, List[str]] = collections.defaultdict(list)
+    for gk, strat in group_meta.items():
+        by_stratum[strat].append(gk)
+
+    rng = random.Random(seed)
+    val_groups: Set[str] = set()
+    for strat in sorted(by_stratum.keys()):
+        gks = sorted(by_stratum[strat])
+        rng.shuffle(gks)
+        n_val = max(1, int(round(len(gks) * val_ratio))) if len(gks) >= 5 else (1 if len(gks) >= 2 else 0)
+        val_groups.update(gks[:n_val])
+    return val_groups
+
+
 def _split_by_group(
     records: Sequence[Dict[str, Any]],
     val_ratio: float,
     seed: int,
     is_sft: bool,
+    preset_val_groups: Optional[Set[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Deterministic group-level train/val split with strict 0 group & 0 prompt fingerprint overlap."""
     by_group: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     for r in records:
-        gk = str((r.get("metadata") or {}).get("group_key") or _prompt_fingerprint(r, is_sft))
+        gk = _record_group_key(r, is_sft)
         by_group[gk].append(r)
 
-    # Stratify groups by bucket so val preserves exact 30/25/45 mix
-    groups_by_bucket: Dict[str, List[str]] = collections.defaultdict(list)
-    for gk, grp in by_group.items():
-        bkt = str((grp[0].get("metadata") or {}).get("bucket") or "other")
-        groups_by_bucket[bkt].append(gk)
-
     rng = random.Random(seed)
-    val_groups: Set[str] = set()
-    for bkt in sorted(groups_by_bucket.keys()):
-        gks = sorted(groups_by_bucket[bkt])
-        rng.shuffle(gks)
-        n_val = max(1, int(round(len(gks) * val_ratio))) if len(gks) >= 5 else (1 if len(gks) >= 2 else 0)
-        val_groups.update(gks[:n_val])
+    if preset_val_groups is not None:
+        val_groups = {gk for gk in by_group if gk in preset_val_groups}
+    else:
+        # Stratify groups by bucket so val preserves exact 30/25/45 mix
+        groups_by_bucket: Dict[str, List[str]] = collections.defaultdict(list)
+        for gk, grp in by_group.items():
+            bkt = str((grp[0].get("metadata") or {}).get("bucket") or "other")
+            groups_by_bucket[bkt].append(gk)
+
+        val_groups = set()
+        for bkt in sorted(groups_by_bucket.keys()):
+            gks = sorted(groups_by_bucket[bkt])
+            rng.shuffle(gks)
+            n_val = max(1, int(round(len(gks) * val_ratio))) if len(gks) >= 5 else (1 if len(gks) >= 2 else 0)
+            val_groups.update(gks[:n_val])
 
     train_raw: List[Dict[str, Any]] = []
     val_raw: List[Dict[str, Any]] = []
@@ -2154,6 +2889,40 @@ def _split_by_group(
     return train_clean, val_raw
 
 
+def _normalize_messages_tool_args(msgs: Any) -> Any:
+    if not isinstance(msgs, list):
+        return msgs
+    fixed_msgs: List[Dict[str, Any]] = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            fixed_msgs.append(m)
+            continue
+        m2 = dict(m)
+        tcs = m2.get("tool_calls")
+        if isinstance(tcs, list):
+            fixed_tcs: List[Dict[str, Any]] = []
+            for tc in tcs:
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                    tc2 = dict(tc)
+                    fn2 = dict(tc["function"])
+                    raw_a = fn2.get("arguments")
+                    if isinstance(raw_a, str):
+                        try:
+                            parsed_a = json.loads(raw_a) if raw_a.strip() else {}
+                            fn2["arguments"] = parsed_a if isinstance(parsed_a, dict) else {}
+                        except Exception:
+                            fn2["arguments"] = {}
+                    elif not isinstance(raw_a, dict):
+                        fn2["arguments"] = {}
+                    tc2["function"] = fn2
+                    fixed_tcs.append(tc2)
+                else:
+                    fixed_tcs.append(tc)
+            m2["tool_calls"] = fixed_tcs
+        fixed_msgs.append(m2)
+    return fixed_msgs
+
+
 def _normalize_record_for_miles(rec: Dict[str, Any], is_sft: bool) -> Dict[str, Any]:
     """
     Ensures every assembled record (including records loaded from cached shards) conforms to
@@ -2162,6 +2931,7 @@ def _normalize_record_for_miles(rec: Dict[str, Any], is_sft: bool) -> Dict[str, 
       - RL records carry top-level `tools` when non-empty (consumed by `--tool-key tools`)
         and omit top-level `tools` when empty (so pure T3A prompts get `tools=None`).
       - SFT records carry `metadata["tools"] = tools or None`.
+      - RL `t3a_click` / `t3a_long_press` records carry geometric `metadata["acceptable_alts"]`.
     """
     out = dict(rec)
     meta = dict(out.get("metadata") or {})
@@ -2173,41 +2943,169 @@ def _normalize_record_for_miles(rec: Dict[str, Any], is_sft: bool) -> Dict[str, 
     else:
         meta["tools"] = None
         out.pop("tools", None)
-    out["metadata"] = meta
 
     msg_key = "messages" if is_sft else "prompt"
-    msgs = out.get(msg_key)
+    msgs = _normalize_messages_tool_args(out.get(msg_key))
     if isinstance(msgs, list):
-        fixed_msgs: List[Dict[str, Any]] = []
-        for m in msgs:
-            if not isinstance(m, dict):
-                fixed_msgs.append(m)
-                continue
-            m2 = dict(m)
-            tcs = m2.get("tool_calls")
-            if isinstance(tcs, list):
-                fixed_tcs: List[Dict[str, Any]] = []
-                for tc in tcs:
-                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
-                        tc2 = dict(tc)
-                        fn2 = dict(tc["function"])
-                        raw_a = fn2.get("arguments")
-                        if isinstance(raw_a, str):
-                            try:
-                                parsed_a = json.loads(raw_a) if raw_a.strip() else {}
-                                fn2["arguments"] = parsed_a if isinstance(parsed_a, dict) else {}
-                            except Exception:
-                                fn2["arguments"] = {}
-                        elif not isinstance(raw_a, dict):
-                            fn2["arguments"] = {}
-                        tc2["function"] = fn2
-                        fixed_tcs.append(tc2)
-                    else:
-                        fixed_tcs.append(tc)
-                m2["tool_calls"] = fixed_tcs
-            fixed_msgs.append(m2)
-        out[msg_key] = fixed_msgs
+        out[msg_key] = msgs
+
+    # Populate geometric `acceptable_alts` on all T3A click / long_press RL records (including reused shards)
+    if not is_sft and meta.get("task_type") == "android_t3a":
+        lbl = out.get("label") if isinstance(out.get("label"), dict) else {}
+        act = str(lbl.get("action_type") or "").strip().lower()
+        if act in ("click", "long_press") and lbl.get("index") is not None and "acceptable_alts" not in meta:
+            prompt_txt = ""
+            if isinstance(msgs, list) and msgs and isinstance(msgs[0], dict):
+                prompt_txt = str(msgs[0].get("content") or "")
+            raw_alts = mine_t3a_geometric_alts(prompt_txt, int(lbl["index"]), action_type=act)
+            valid_idx = meta.get("valid_indices")
+            if isinstance(valid_idx, list) and valid_idx:
+                vset = {int(x) for x in valid_idx}
+                raw_alts = [a for a in raw_alts if a["index"] in vset]
+            meta["acceptable_alts"] = raw_alts
+
+    out["metadata"] = meta
     return out
+
+
+def _normalize_dpo_record_for_miles(rec: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(rec)
+    meta = dict(out.get("metadata") or {})
+    tools = meta.get("tools")
+    if isinstance(tools, list) and len(tools) > 0:
+        meta["tools"] = tools
+        out["tools"] = tools
+    else:
+        meta["tools"] = None
+        out.pop("tools", None)
+    out["metadata"] = meta
+    out["prompt"] = _normalize_messages_tool_args(out.get("prompt"))
+    out["chosen"] = _normalize_messages_tool_args(out.get("chosen"))
+    out["rejected"] = _normalize_messages_tool_args(out.get("rejected"))
+    return out
+
+
+def _is_stale_t3a_wait_infeasible(item: Dict[str, Any]) -> bool:
+    if item.get("subtype") != "t3a_infeasible":
+        return False
+    sft_msgs = (item.get("sft") or {}).get("messages") or []
+    for m in sft_msgs:
+        if isinstance(m, dict) and STALE_T3A_WAIT_MARKER in str(m.get("content") or ""):
+            return True
+    for r in (item.get("rl") or []):
+        for m in (r.get("prompt") or []):
+            if isinstance(m, dict) and STALE_T3A_WAIT_MARKER in str(m.get("content") or ""):
+                return True
+    return False
+
+
+_T3A_GOAL_LINE_RE = re.compile(
+    r"The current user goal/request is:\s*(.*?)\n\nHere is a history of what you have done so far:",
+    flags=re.DOTALL,
+)
+
+
+def _extract_t3a_goal_from_prompt(prompt: str) -> str:
+    m = _T3A_GOAL_LINE_RE.search(prompt or "")
+    return m.group(1).strip() if m else ""
+
+
+def _refresh_cached_t3a_infeasible_item(item: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """
+    Re-synthesizes legacy cached `t3a_infeasible` items in-place using `t3a_formatter.py`'s
+    expanded v2 multi-step app/target/template pools directly on the real `ui_elements_description`
+    already embedded in the cached prompt (zero GCS re-download needed).
+    Returns `(updated_item, was_refreshed)`.
+    """
+    if item.get("subtype") != "t3a_infeasible":
+        return item, False
+    sft = item.get("sft") or {}
+    sft_meta = sft.get("metadata") or {}
+    if sft_meta.get("infeasible_pool_version") == "v2":
+        return item, False
+
+    raw_prompt = ""
+    sft_msgs = sft.get("messages") or []
+    if sft_msgs and isinstance(sft_msgs[0], dict):
+        raw_prompt = str(sft_msgs[0].get("content") or "")
+    if not raw_prompt:
+        rl_list = item.get("rl") or []
+        if rl_list and isinstance(rl_list[0].get("prompt"), list) and rl_list[0]["prompt"]:
+            raw_prompt = str(rl_list[0]["prompt"][0].get("content") or "")
+
+    ui_desc = extract_ui_elements_description_from_t3a_prompt(raw_prompt)
+    if not ui_desc:
+        return item, False
+
+    gk = str(item.get("group_key") or "")
+    dk = str(item.get("dedup_key") or "")
+    seed_int = int(_sha1_hex(f"{gk}|{dk}|t3a_inf_v2")[:8], 16)
+    synth = synthesize_t3a_infeasible_from_ui_desc(ui_desc, rng=random.Random(seed_int), variant=seed_int)
+    if synth is None:
+        return item, False
+    new_prompt, new_resp, new_label, new_goal = synth
+    if len(new_prompt) > 60000:
+        return item, False
+
+    new_sft_meta = dict(sft_meta)
+    new_sft_meta["infeasible_pool_version"] = "v2"
+    chk = score_miles_sample(new_resp, new_label, new_sft_meta)
+    if chk["score"] < 0.999:
+        return item, False
+
+    new_sft = {
+        "messages": [
+            {"role": "user", "content": new_prompt},
+            {"role": "assistant", "content": new_resp},
+        ],
+        "metadata": new_sft_meta,
+    }
+    new_rl_list: List[Dict[str, Any]] = []
+    for r in (item.get("rl") or []):
+        rm = dict(r.get("metadata") or {})
+        rm["infeasible_pool_version"] = "v2"
+        new_rl_list.append(
+            {
+                "prompt": [{"role": "user", "content": new_prompt}],
+                "label": dict(new_label),
+                "metadata": rm,
+            }
+        )
+    if not new_rl_list:
+        new_rl_list = [
+            {
+                "prompt": [{"role": "user", "content": new_prompt}],
+                "label": dict(new_label),
+                "metadata": dict(new_sft_meta),
+            }
+        ]
+
+    new_item = dict(item)
+    new_item["sft"] = new_sft
+    new_item["rl"] = new_rl_list
+    new_item["dedup_key"] = _sha1_hex(f"t3a_inf_v2|{new_goal}|{_sha1_hex(ui_desc)[:16]}")
+    return new_item, True
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _get_git_commit() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or "unknown"
+    except Exception:
+        return "unknown"
 
 
 def build_smoke_128(records: Sequence[Dict[str, Any]], *, is_sft: bool = False, seed: int = 2026) -> List[Dict[str, Any]]:
@@ -2285,21 +3183,57 @@ def assemble_miles_global_datasets(
     max_rl_total: int = 0,
     seed: int = 2026,
     leak_guard_stats: Optional[Dict[str, int]] = None,
+    cli_args: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Balances buckets to exact target ratios, performs group split, builds smoke-128, writes files & audit."""
+    """
+    Balances buckets to exact target ratios, performs unified group-level split across
+    SFT/RL/DPO, builds smoke-128, writes all JSONLs + `stats_and_audit.json` + immutable `manifest.json`.
+    """
     ratios = ratios or {"tool_call": 0.30, "multi_turn": 0.25, "android_t3a": 0.45}
     rng = random.Random(seed)
 
-    # Global dedup by `dedup_key`
+    # Global dedup by `dedup_key`, plus defensive filtering of stale wait-infeasible,
+    # in-place v2 pool refresh of cached `t3a_infeasible`, and legacy APIGen abstain cleanup.
     unique_items: List[Dict[str, Any]] = []
     seen_dk: Set[str] = set()
+    stale_wait_inf_filtered = 0
+    t3a_inf_refreshed = 0
+    apigen_reclassified = 0
     for it in all_items:
+        if _is_stale_t3a_wait_infeasible(it):
+            stale_wait_inf_filtered += 1
+            continue
+        if it.get("subtype") == "t3a_infeasible":
+            it, did_refresh = _refresh_cached_t3a_infeasible_item(it)
+            if did_refresh:
+                t3a_inf_refreshed += 1
+        if it.get("source") == "apigen_mt":
+            it, fx = _sanitize_cached_apigen_mt_item(it)
+            apigen_reclassified += fx
         dk = str(it.get("dedup_key") or "")
         if dk and dk in seen_dk:
             continue
         if dk:
             seen_dk.add(dk)
         unique_items.append(it)
+
+    # Collect all unique DPO records (e.g. from When2Call `pref`) BEFORE Bucket 1 downsampling
+    # so every verified preference pair is preserved in `dpo_train` / `dpo_val`.
+    dpo_all_records: List[Dict[str, Any]] = []
+    seen_dpo_sig: Set[str] = set()
+    for it in unique_items:
+        for drec in (it.get("dpo") or []):
+            norm_d = _normalize_dpo_record_for_miles(drec)
+            sig = _sha1_hex(
+                json.dumps(
+                    {"p": norm_d.get("prompt"), "c": norm_d.get("chosen"), "r": norm_d.get("rejected")},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+            )
+            if sig not in seen_dpo_sig:
+                seen_dpo_sig.add(sig)
+                dpo_all_records.append(norm_d)
 
     # Partition by bucket
     raw_by_bucket: Dict[str, List[Dict[str, Any]]] = {"tool_call": [], "multi_turn": [], "android_t3a": []}
@@ -2308,18 +3242,22 @@ def assemble_miles_global_datasets(
         if bkt in raw_by_bucket:
             raw_by_bucket[bkt].append(it)
 
-    # Balance Bucket 1 internally (~65% call / ~35% abstain+clarify)
-    raw_by_bucket["tool_call"] = _balance_bucket1_call_vs_align(raw_by_bucket["tool_call"], call_share=0.65, rng=rng)
+    # Balance Bucket 1 internally (~68% call / ~32% align so post-split stays >=65% call, <=35% align)
+    raw_by_bucket["tool_call"] = _balance_bucket1_call_vs_align(raw_by_bucket["tool_call"], call_share=0.68, rng=rng)
 
-    # Also enforce Bucket 3 internal composition: ~84% real actions / ~10% infeasible / ~6% summary
+    # Enforce Bucket 3 internal composition: ~92% real actions / <=2% infeasible (~1.9% target) / ~6% summary
     b3_real = [x for x in raw_by_bucket["android_t3a"] if x["subtype"] not in ("t3a_infeasible", "t3a_summary")]
     b3_inf = [x for x in raw_by_bucket["android_t3a"] if x["subtype"] == "t3a_infeasible"]
     b3_sum = [x for x in raw_by_bucket["android_t3a"] if x["subtype"] == "t3a_summary"]
     if b3_real:
-        max_inf = int(round(len(b3_real) * (0.10 / 0.84)))
-        max_sum = int(round(len(b3_real) * (0.06 / 0.84)))
-        b3_inf = _stratified_sample_items(b3_inf, max_inf, rng) if len(b3_inf) > max_inf else b3_inf
+        max_sum = int(round(len(b3_real) * (0.06 / 0.92)))
         b3_sum = _stratified_sample_items(b3_sum, max_sum, rng) if len(b3_sum) > max_sum else b3_sum
+        non_inf_n = len(b3_real) + len(b3_sum)
+        # Keep infeasible strictly <= 2.0% of the android_t3a bucket (target ~1.9%)
+        max_inf = int(non_inf_n * (0.019 / 0.981))
+        if b3_inf and max_inf == 0 and non_inf_n >= 50:
+            max_inf = 1
+        b3_inf = _stratified_sample_items(b3_inf, max_inf, rng) if len(b3_inf) > max_inf else b3_inf
         raw_by_bucket["android_t3a"] = b3_real + b3_inf + b3_sum
 
     # --- 1. SFT Assembly (1 SFT row per item) ---
@@ -2332,9 +3270,6 @@ def assemble_miles_global_datasets(
             if it.get("sft"):
                 sft_all_records.append(_normalize_record_for_miles(it["sft"], is_sft=True))
 
-    sft_train, sft_val = _split_by_group(sft_all_records, val_ratio=val_ratio, seed=seed, is_sft=True)
-    sft_smoke_128 = build_smoke_128(sft_train, is_sft=True, seed=seed + 3)
-
     # --- 2. RL Assembly (expanded decision turns per item) ---
     rl_pool_by_bucket: Dict[str, List[Dict[str, Any]]] = {"tool_call": [], "multi_turn": [], "android_t3a": []}
     for bkt in ("tool_call", "multi_turn", "android_t3a"):
@@ -2342,14 +3277,19 @@ def assemble_miles_global_datasets(
             for r in (it.get("rl") or []):
                 rl_pool_by_bucket[bkt].append(r)
 
-    # Re-balance Bucket 1 RL call vs align (~65/35)
+    # Re-balance Bucket 1 RL call vs align (~68/32 so post-split stays >=65% call / <=35% align)
     b1_rl_call = [r for r in rl_pool_by_bucket["tool_call"] if r["label"].get("expected_behavior") == "call"]
     b1_rl_align = [r for r in rl_pool_by_bucket["tool_call"] if r["label"].get("expected_behavior") != "call"]
     if b1_rl_call and b1_rl_align:
-        max_al = int(round(len(b1_rl_call) * 0.35 / 0.65))
+        max_al = int(round(len(b1_rl_call) * (0.32 / 0.68)))
         if len(b1_rl_align) > max_al:
-            rng.shuffle(b1_rl_align)
-            b1_rl_align = b1_rl_align[:max_al]
+            al_wrapped = [{"subtype": (r.get("metadata") or {}).get("subtype", "other"), "rec": r} for r in b1_rl_align]
+            b1_rl_align = [x["rec"] for x in _stratified_sample_items(al_wrapped, max_al, rng)]
+        else:
+            max_cl = int(round(len(b1_rl_align) * (0.68 / 0.32)))
+            if len(b1_rl_call) > max_cl:
+                cl_wrapped = [{"subtype": (r.get("metadata") or {}).get("subtype", "other"), "rec": r} for r in b1_rl_call]
+                b1_rl_call = [x["rec"] for x in _stratified_sample_items(cl_wrapped, max_cl, rng)]
         rl_pool_by_bucket["tool_call"] = b1_rl_call + b1_rl_align
 
     rl_avail = {k: len(v) for k, v in rl_pool_by_bucket.items()}
@@ -2360,23 +3300,73 @@ def assemble_miles_global_datasets(
         sampled = _stratified_sample_items(pool_items, rl_targets[bkt], rng)
         rl_all_records.extend(_normalize_record_for_miles(x["rec"], is_sft=False) for x in sampled)
 
-    rl_train, rl_val = _split_by_group(rl_all_records, val_ratio=val_ratio, seed=seed + 1, is_sft=False)
+    # --- 3. Unified Group-Level Train/Val Split Across SFT, RL & DPO (0 Cross-Split Leakage) ---
+    unified_val_groups = _assign_unified_val_groups(
+        [
+            (sft_all_records, True),
+            (rl_all_records, False),
+            (dpo_all_records, False),
+        ],
+        val_ratio=val_ratio,
+        seed=seed,
+    )
+    sft_train, sft_val = _split_by_group(sft_all_records, val_ratio=val_ratio, seed=seed, is_sft=True, preset_val_groups=unified_val_groups)
+    rl_train, rl_val = _split_by_group(rl_all_records, val_ratio=val_ratio, seed=seed + 1, is_sft=False, preset_val_groups=unified_val_groups)
+    dpo_train, dpo_val = _split_by_group(dpo_all_records, val_ratio=val_ratio, seed=seed + 4, is_sft=False, preset_val_groups=unified_val_groups)
+
+    # Enforce strict global prompt-fingerprint separation between ALL train sets and ALL val sets
+    all_val_fps = (
+        {_prompt_fingerprint(r, True) for r in sft_val}
+        | {_prompt_fingerprint(r, False) for r in rl_val}
+        | {_prompt_fingerprint(r, False) for r in dpo_val}
+    )
+    sft_train = [r for r in sft_train if _prompt_fingerprint(r, True) not in all_val_fps]
+    rl_train = [r for r in rl_train if _prompt_fingerprint(r, False) not in all_val_fps]
+    dpo_train = [r for r in dpo_train if _prompt_fingerprint(r, False) not in all_val_fps]
+
+    sft_smoke_128 = build_smoke_128(sft_train, is_sft=True, seed=seed + 3)
     rl_smoke_128 = build_rl_smoke_128(rl_train, seed=seed + 2)
 
     # Write final JSONL outputs
     out_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_jsonl(out_dir / "sft_train.jsonl", sft_train)
-    _atomic_write_jsonl(out_dir / "sft_val.jsonl", sft_val)
-    _atomic_write_jsonl(out_dir / "sft_smoke_128.jsonl", sft_smoke_128)
-    _atomic_write_jsonl(out_dir / "rl_train.jsonl", rl_train)
-    _atomic_write_jsonl(out_dir / "rl_val.jsonl", rl_val)
-    _atomic_write_jsonl(out_dir / "rl_smoke_128.jsonl", rl_smoke_128)
+    output_tables: List[Tuple[str, List[Dict[str, Any]]]] = [
+        ("sft_train", sft_train),
+        ("sft_val", sft_val),
+        ("sft_smoke_128", sft_smoke_128),
+        ("rl_train", rl_train),
+        ("rl_val", rl_val),
+        ("rl_smoke_128", rl_smoke_128),
+        ("dpo_train", dpo_train),
+        ("dpo_val", dpo_val),
+    ]
+    file_manifest: Dict[str, Dict[str, Any]] = {}
+    for key, rows in output_tables:
+        p = out_dir / f"{key}.jsonl"
+        _atomic_write_jsonl(p, rows)
+        file_manifest[key] = {
+            "filename": p.name,
+            "rows": len(rows),
+            "bytes": p.stat().st_size,
+            "sha256": _file_sha256(p),
+        }
 
-    # Audit checks
+    # Audit & health metric calculations
     sft_train_fps = {_prompt_fingerprint(r, True) for r in sft_train}
     sft_val_fps = {_prompt_fingerprint(r, True) for r in sft_val}
     rl_train_fps = {_prompt_fingerprint(r, False) for r in rl_train}
     rl_val_fps = {_prompt_fingerprint(r, False) for r in rl_val}
+    dpo_train_fps = {_prompt_fingerprint(r, False) for r in dpo_train}
+    dpo_val_fps = {_prompt_fingerprint(r, False) for r in dpo_val}
+
+    zero_overlap_gates = {
+        "sft_train_val_prompt_overlap": len(sft_train_fps & sft_val_fps),
+        "rl_train_val_prompt_overlap": len(rl_train_fps & rl_val_fps),
+        "dpo_train_val_prompt_overlap": len(dpo_train_fps & dpo_val_fps),
+        "dpo_train_vs_sft_rl_val_overlap": len(dpo_train_fps & (sft_val_fps | rl_val_fps)),
+        "dpo_val_vs_sft_rl_train_overlap": len(dpo_val_fps & (sft_train_fps | rl_train_fps)),
+        "sft_rl_cross_train_val_overlap": len((sft_train_fps & rl_val_fps) | (rl_train_fps & sft_val_fps)),
+    }
+    zero_overlap_gates["all_zero"] = all(v == 0 for v in zero_overlap_gates.values())
 
     def _dist(recs: Sequence[Dict[str, Any]], key: str) -> Dict[str, int]:
         return dict(collections.Counter(str((r.get("metadata") or {}).get(key) or "unknown") for r in recs))
@@ -2384,6 +3374,135 @@ def assemble_miles_global_datasets(
     def _pcts(counts: Dict[str, int]) -> Dict[str, float]:
         tot = sum(counts.values()) or 1
         return {k: round(100.0 * v / tot, 2) for k, v in sorted(counts.items())}
+
+    # Parallel share across Bucket 1 (tool_call) + Bucket 2 (multi_turn)
+    sft_tool_mt = [r for r in sft_train if (r.get("metadata") or {}).get("bucket") in ("tool_call", "multi_turn")]
+    sft_par_cnt = sum(
+        1
+        for r in sft_tool_mt
+        if any(
+            isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and isinstance(m.get("tool_calls"), list)
+            and len(m["tool_calls"]) >= 2
+            for m in (r.get("messages") or [])
+        )
+    )
+    parallel_share_sft = round(100.0 * sft_par_cnt / len(sft_tool_mt), 2) if sft_tool_mt else 0.0
+
+    rl_tool_mt = [r for r in rl_train if (r.get("metadata") or {}).get("bucket") in ("tool_call", "multi_turn")]
+    rl_par_cnt = sum(
+        1
+        for r in rl_tool_mt
+        if (r.get("label") or {}).get("expected_behavior") == "call"
+        and len((r.get("label") or {}).get("tool_calls") or []) >= 2
+    )
+    parallel_share_rl = round(100.0 * rl_par_cnt / len(rl_tool_mt), 2) if rl_tool_mt else 0.0
+
+    # Bucket 1 call vs non-call share
+    b1_sft = [r for r in sft_train if (r.get("metadata") or {}).get("bucket") == "tool_call"]
+    b1_sft_calls = sum(
+        1
+        for r in b1_sft
+        if any(
+            isinstance(m, dict) and m.get("role") == "assistant" and bool(m.get("tool_calls"))
+            for m in (r.get("messages") or [])
+        )
+    )
+    bucket1_call_share_sft = round(100.0 * b1_sft_calls / len(b1_sft), 2) if b1_sft else 0.0
+
+    b1_rl = [r for r in rl_train if (r.get("metadata") or {}).get("bucket") == "tool_call"]
+    b1_rl_calls = sum(1 for r in b1_rl if (r.get("label") or {}).get("expected_behavior") == "call")
+    bucket1_call_share_rl = round(100.0 * b1_rl_calls / len(b1_rl), 2) if b1_rl else 0.0
+
+    # Multi-turn source diversity
+    mt_sft = [r for r in sft_train if (r.get("metadata") or {}).get("bucket") == "multi_turn"]
+    mt_rl = [r for r in rl_train if (r.get("metadata") or {}).get("bucket") == "multi_turn"]
+    mt_source_share_sft = _pcts(_dist(mt_sft, "source")) if mt_sft else {}
+    mt_source_share_rl = _pcts(_dist(mt_rl, "source")) if mt_rl else {}
+
+    # T3A infeasible %, stale-wait check, and click/long_press geometric alts coverage
+    t3a_sft = [r for r in sft_train if (r.get("metadata") or {}).get("bucket") == "android_t3a"]
+    t3a_sft_inf = sum(1 for r in t3a_sft if (r.get("metadata") or {}).get("subtype") == "t3a_infeasible")
+    t3a_infeasible_pct = round(100.0 * t3a_sft_inf / len(t3a_sft), 2) if t3a_sft else 0.0
+
+    t3a_rl = [r for r in rl_train if (r.get("metadata") or {}).get("bucket") == "android_t3a"]
+    t3a_rl_inf = sum(1 for r in t3a_rl if (r.get("metadata") or {}).get("subtype") == "t3a_infeasible")
+    t3a_infeasible_pct_rl = round(100.0 * t3a_rl_inf / len(t3a_rl), 2) if t3a_rl else 0.0
+
+    t3a_rl_clicks = [
+        r for r in t3a_rl if (r.get("metadata") or {}).get("subtype") in ("t3a_click", "t3a_long_press")
+    ]
+    t3a_rl_clicks_with_alts = sum(
+        1 for r in t3a_rl_clicks if len((r.get("metadata") or {}).get("acceptable_alts") or []) >= 1
+    )
+    t3a_click_alts_coverage_pct = (
+        round(100.0 * t3a_rl_clicks_with_alts / len(t3a_rl_clicks), 2) if t3a_rl_clicks else 0.0
+    )
+
+    t3a_inf_goals_sft: Set[str] = set()
+    for r in (sft_train + sft_val):
+        if (r.get("metadata") or {}).get("subtype") == "t3a_infeasible":
+            msgs = r.get("messages") or []
+            if msgs and isinstance(msgs[0], dict):
+                g = _extract_t3a_goal_from_prompt(str(msgs[0].get("content") or ""))
+                if g:
+                    t3a_inf_goals_sft.add(g)
+    t3a_inf_goals_rl: Set[str] = set()
+    for r in (rl_train + rl_val):
+        if (r.get("metadata") or {}).get("subtype") == "t3a_infeasible":
+            p_msgs = r.get("prompt") or []
+            if p_msgs and isinstance(p_msgs[0], dict):
+                g = _extract_t3a_goal_from_prompt(str(p_msgs[0].get("content") or ""))
+                if g:
+                    t3a_inf_goals_rl.add(g)
+    t3a_infeasible_unique_goals = len(t3a_inf_goals_sft | t3a_inf_goals_rl)
+
+    stale_wait_in_outputs = sum(
+        1
+        for r in (sft_train + sft_val)
+        if (r.get("metadata") or {}).get("subtype") == "t3a_infeasible"
+        and any(STALE_T3A_WAIT_MARKER in str(m.get("content") or "") for m in (r.get("messages") or []) if isinstance(m, dict))
+    ) + sum(
+        1
+        for r in (rl_train + rl_val)
+        if (r.get("metadata") or {}).get("subtype") == "t3a_infeasible"
+        and any(STALE_T3A_WAIT_MARKER in str(m.get("content") or "") for m in (r.get("prompt") or []) if isinstance(m, dict))
+    )
+
+    apigen_abstain_train = sum(
+        1
+        for r in rl_train
+        if (r.get("metadata") or {}).get("source") == "apigen_mt"
+        and (r.get("label") or {}).get("expected_behavior") == "abstain"
+    )
+    apigen_abstain_total = apigen_abstain_train + sum(
+        1
+        for r in rl_val
+        if (r.get("metadata") or {}).get("source") == "apigen_mt"
+        and (r.get("label") or {}).get("expected_behavior") == "abstain"
+    )
+
+    health_metrics = {
+        "parallel_share_sft": parallel_share_sft,
+        "parallel_share_rl": parallel_share_rl,
+        "bucket1_call_share_sft": bucket1_call_share_sft,
+        "bucket1_call_share_rl": bucket1_call_share_rl,
+        "mt_source_share_sft": mt_source_share_sft,
+        "mt_source_share_rl": mt_source_share_rl,
+        "t3a_infeasible_pct": t3a_infeasible_pct,
+        "t3a_infeasible_pct_rl": t3a_infeasible_pct_rl,
+        "t3a_infeasible_unique_goals": t3a_infeasible_unique_goals,
+        "t3a_infeasible_unique_goals_sft": len(t3a_inf_goals_sft),
+        "t3a_infeasible_unique_goals_rl": len(t3a_inf_goals_rl),
+        "t3a_stale_wait_infeasible_count": stale_wait_in_outputs,
+        "t3a_click_alts_coverage_pct": t3a_click_alts_coverage_pct,
+        "apigen_abstain_count": apigen_abstain_train,
+        "apigen_abstain_count_total": apigen_abstain_total,
+        "dpo_train_count": len(dpo_train),
+        "dpo_val_count": len(dpo_val),
+        "zero_overlap_gates": zero_overlap_gates,
+    }
 
     sft_bkt_counts = _dist(sft_train, "bucket")
     rl_bkt_counts = _dist(rl_train, "bucket")
@@ -2393,12 +3512,18 @@ def assemble_miles_global_datasets(
         "counts": {
             "raw_unique_items_by_bucket": sft_avail,
             "raw_rl_pool_by_bucket": rl_avail,
+            "raw_dpo_pool": len(dpo_all_records),
+            "stale_t3a_wait_infeasible_filtered": stale_wait_inf_filtered,
+            "t3a_infeasible_refreshed": t3a_inf_refreshed,
+            "apigen_stale_abstain_reclassified": apigen_reclassified,
             "sft_train": len(sft_train),
             "sft_val": len(sft_val),
             "sft_smoke_128": len(sft_smoke_128),
             "rl_train": len(rl_train),
             "rl_val": len(rl_val),
             "rl_smoke_128": len(rl_smoke_128),
+            "dpo_train": len(dpo_train),
+            "dpo_val": len(dpo_val),
         },
         "sft_train_bucket_counts": sft_bkt_counts,
         "sft_train_bucket_pct": _pcts(sft_bkt_counts),
@@ -2408,16 +3533,35 @@ def assemble_miles_global_datasets(
         "rl_train_bucket_pct": _pcts(rl_bkt_counts),
         "rl_train_sources": _dist(rl_train, "source"),
         "rl_train_subtypes": _dist(rl_train, "subtype"),
+        "dpo_train_subtypes": _dist(dpo_train, "subtype"),
         "rl_smoke_128_bucket_counts": smoke_bkt_counts,
         "rl_smoke_128_bucket_pct": _pcts(smoke_bkt_counts),
         "rl_smoke_128_subtypes": _dist(rl_smoke_128, "subtype"),
+        "health_metrics": health_metrics,
         "audit_gates": {
-            "sft_train_val_prompt_overlap": len(sft_train_fps & sft_val_fps),
-            "rl_train_val_prompt_overlap": len(rl_train_fps & rl_val_fps),
+            **zero_overlap_gates,
             "leak_guard_index": leak_guard_stats or {},
         },
     }
     (out_dir / "stats_and_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    manifest = {
+        "schema_version": "miles_global_v2",
+        "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_commit": _get_git_commit(),
+        "config": {
+            "ratios": ratios,
+            "val_ratio": val_ratio,
+            "seed": seed,
+            "max_sft_total": max_sft_total,
+            "max_rl_total": max_rl_total,
+            "cli_args": cli_args or {},
+        },
+        "files": file_manifest,
+        "health_metrics": health_metrics,
+        "leak_guard_index": leak_guard_stats or {},
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return audit
 
 
@@ -2427,14 +3571,27 @@ def assemble_miles_global_datasets(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Build pure open-source multi-task Miles dataset (miles_global_v1).")
+    ap = argparse.ArgumentParser(description="Build pure open-source multi-task Miles dataset (miles_global_v2).")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    ap.add_argument(
+        "--reuse-shards-dir",
+        type=Path,
+        default=None,
+        help="Read-only directory of cached `ac_t3a_00..19.jsonl` & `toolace.jsonl` shards to reuse (e.g. miles_global_v1/shards)",
+    )
     ap.add_argument("--ac-shards", type=str, default="0-19", help='AndroidControl shards: "0-19", "0,1", or "none"')
     ap.add_argument("--ac-workers", type=int, default=5, help="Concurrent GCS workers for AndroidControl shards")
     ap.add_argument("--ac-max-episodes-per-shard", type=int, default=0, help="Debug cap per shard (0=full)")
     ap.add_argument("--skip-toolace", action="store_true")
     ap.add_argument("--skip-when2call", action="store_true")
     ap.add_argument("--skip-apigen-mt", action="store_true")
+    ap.add_argument(
+        "--include-toucan",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include public Agent-Ark/Toucan-1.5M MCP trajectories (default: True)",
+    )
+    ap.add_argument("--toucan-max-rows", type=int, default=10000, help="Max curated Toucan-1.5M rows to include")
     ap.add_argument("--include-xlam", action="store_true", help="Include Salesforce/xlam-function-calling-60k if HF_TOKEN set")
     ap.add_argument("--xlam-max-rows", type=int, default=12000)
     ap.add_argument("--ratio-tool", type=float, default=0.30)
@@ -2449,6 +3606,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     shard_dir = args.out_dir / "shards"
     shard_dir.mkdir(parents=True, exist_ok=True)
+    reuse_dir: Optional[Path] = args.reuse_shards_dir if (args.reuse_shards_dir and args.reuse_shards_dir.is_dir()) else None
+    if args.reuse_shards_dir and reuse_dir is None:
+        print(f"[warn] --reuse-shards-dir not found: {args.reuse_shards_dir}; fetching normally", flush=True)
 
     t0 = time.time()
     guards = load_global_leak_guards()
@@ -2457,42 +3617,81 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     all_items: List[Dict[str, Any]] = []
 
     if not args.skip_toolace:
-        all_items.extend(fetch_and_clean_toolace(shard_dir / "toolace.jsonl", guards, force=args.force))
+        local_toolace = shard_dir / "toolace.jsonl"
+        reused_toolace = (reuse_dir / "toolace.jsonl") if reuse_dir else None
+        if (not args.force) and (not local_toolace.is_file()) and reused_toolace and reused_toolace.is_file():
+            rows = _read_jsonl(reused_toolace)
+            print(f"[toolace] reused {len(rows)} rows from {reused_toolace}", flush=True)
+            all_items.extend(rows)
+        else:
+            all_items.extend(fetch_and_clean_toolace(local_toolace, guards, force=args.force))
 
+    # Never reuse stale v1 `when2call.jsonl` (which discarded `rejected_response` DPO pairs)
     if not args.skip_when2call:
         all_items.extend(fetch_and_clean_when2call(shard_dir / "when2call.jsonl", guards, force=args.force))
+
+    if args.include_toucan:
+        all_items.extend(
+            fetch_and_clean_toucan(
+                shard_dir / "toucan.jsonl",
+                guards,
+                max_rows=args.toucan_max_rows,
+                force=args.force,
+            )
+        )
 
     if args.include_xlam:
         all_items.extend(fetch_and_clean_xlam(shard_dir / "xlam.jsonl", guards, max_rows=args.xlam_max_rows, force=args.force))
 
+    # Never reuse stale v1 `apigen_mt.jsonl` from `--reuse-shards-dir`; fetch & classify fresh
     if not args.skip_apigen_mt:
         all_items.extend(fetch_and_clean_apigen_mt(shard_dir / "apigen_mt.jsonl", guards, force=args.force))
 
     ac_ids = parse_shard_spec(args.ac_shards)
     if ac_ids:
-        print(f"[ac_t3a] streaming {len(ac_ids)} shards ({ac_ids[0]:02d}..{ac_ids[-1]:02d}) with {args.ac_workers} workers ...", flush=True)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.ac_workers)) as pool:
-            futs = {
-                pool.submit(
-                    fetch_android_control_t3a_shard,
-                    sid,
-                    shard_dir,
-                    max_episodes=args.ac_max_episodes_per_shard,
-                    force=args.force,
-                ): sid
-                for sid in ac_ids
-            }
-            for fut in concurrent.futures.as_completed(futs):
-                sid = futs[fut]
-                p = fut.result()
-                shard_rows = _read_jsonl(p)
+        fetch_ids: List[int] = []
+        for sid in ac_ids:
+            local_ac = shard_dir / f"ac_t3a_{sid:02d}.jsonl"
+            reused_ac = (reuse_dir / f"ac_t3a_{sid:02d}.jsonl") if reuse_dir else None
+            if (not args.force) and (not local_ac.is_file()) and reused_ac and reused_ac.is_file():
+                shard_rows = _read_jsonl(reused_ac)
                 all_items.extend(shard_rows)
-                print(f"[ac_t3a] loaded shard {sid:02d}: {len(shard_rows)} items", flush=True)
+                print(f"[ac_t3a] reused shard {sid:02d}: {len(shard_rows)} items from {reused_ac}", flush=True)
+            else:
+                fetch_ids.append(sid)
+
+        if fetch_ids:
+            print(
+                f"[ac_t3a] streaming {len(fetch_ids)} shards ({fetch_ids[0]:02d}..{fetch_ids[-1]:02d}) "
+                f"with {args.ac_workers} workers ...",
+                flush=True,
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.ac_workers)) as pool:
+                futs = {
+                    pool.submit(
+                        fetch_android_control_t3a_shard,
+                        sid,
+                        shard_dir,
+                        max_episodes=args.ac_max_episodes_per_shard,
+                        force=args.force,
+                    ): sid
+                    for sid in fetch_ids
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    sid = futs[fut]
+                    p = fut.result()
+                    shard_rows = _read_jsonl(p)
+                    all_items.extend(shard_rows)
+                    print(f"[ac_t3a] loaded shard {sid:02d}: {len(shard_rows)} items", flush=True)
 
     ratios = {
         "tool_call": args.ratio_tool,
         "multi_turn": args.ratio_mt,
         "android_t3a": args.ratio_t3a,
+    }
+    cli_args_dict = {
+        k: (str(v) if isinstance(v, Path) else v)
+        for k, v in vars(args).items()
     }
     audit = assemble_miles_global_datasets(
         all_items,
@@ -2503,6 +3702,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_rl_total=args.max_rl_total,
         seed=args.seed,
         leak_guard_stats=guards.stats(),
+        cli_args=cli_args_dict,
     )
     elapsed = time.time() - t0
     print(f"\n[done] elapsed={elapsed:.1f}s out_dir={args.out_dir}", flush=True)
