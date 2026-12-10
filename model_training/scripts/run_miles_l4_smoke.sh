@@ -15,6 +15,8 @@ DATA_DIR="${DATA_DIR:-/workspace/data}"
 WORK_DIR="${WORK_DIR:-/workspace}"
 OUT_DIR="${OUT_DIR:-/workspace/smoke_out}"
 STAGE="${STAGE:-all}"  # preflight | sft | rl | all
+# LFM2.5 uses ChatML `<|im_start|>`/`<|im_end|>` markers identical to Miles's `qwen` loss-mask parser.
+TOKENIZER_TYPE="${TOKENIZER_TYPE:-qwen}"
 
 mkdir -p "$OUT_DIR" "$(dirname "$MODEL_LOCAL")"
 export PYTHONPATH="${WORK_DIR}:${PYTHONPATH:-}"
@@ -71,8 +73,8 @@ cfg = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
 print("[preflight] config architectures:", getattr(cfg, "architectures", None), "model_type:", cfg.model_type)
 
 tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
-mask_gen = MultiTurnLossMaskGenerator(tok, tokenizer_type="qwen")
-print(f"[preflight] tokenizer loaded: vocab={len(tok)} sys_len={mask_gen.system_message_length} gen_len={mask_gen.gen_token_length}")
+mask_gen = MultiTurnLossMaskGenerator(tok, tokenizer_type="${TOKENIZER_TYPE}")
+print(f"[preflight] tokenizer loaded (type=${TOKENIZER_TYPE}): vocab={len(tok)} sys_len={mask_gen.system_message_length} gen_len={mask_gen.gen_token_length}")
 
 # Verify ALL 128 SFT smoke rows render & build non-empty loss_mask cleanly
 sft_rows = [json.loads(ln) for ln in (data_dir / "sft_smoke_128.jsonl").read_text().splitlines() if ln.strip()]
@@ -102,13 +104,15 @@ ds = Dataset(
 print(f"[preflight] RL Dataset loaded: {len(ds)}/128 samples under max_length=7168")
 assert len(ds) >= 100, f"Too few RL smoke samples survived max_length filter: {len(ds)}"
 
-# Verify tool prompts actually got tool definitions injected, and T3A prompts did NOT
+# Verify tool prompts actually got tool definitions injected, and Android GUI (gxml / t3a) prompts did NOT
 has_tool_prompt = any(("List of tools:" in s.prompt or "# Tools" in s.prompt) for s in ds.samples if s.metadata.get("bucket") == "tool_call")
-t3a_clean = all(("List of tools:" not in s.prompt and "# Tools" not in s.prompt) for s in ds.samples if s.metadata.get("bucket") == "android_t3a")
-print(f"[preflight] tool_injection_ok={has_tool_prompt} t3a_no_tool_header_ok={t3a_clean}")
-assert has_tool_prompt and t3a_clean
+gui_samples = [s for s in ds.samples if s.metadata.get("bucket") in ("android_gxml", "android_t3a")]
+gui_clean = all(("List of tools:" not in s.prompt and "# Tools" not in s.prompt) for s in gui_samples)
+gui_buckets = sorted({s.metadata.get("bucket") for s in gui_samples})
+print(f"[preflight] tool_injection_ok={has_tool_prompt} gui_no_tool_header_ok={gui_clean} gui_buckets={gui_buckets} gui_n={len(gui_samples)}")
+assert has_tool_prompt and gui_clean and len(gui_samples) > 0
 
-# Verify Miles load_function resolves model_training.miles_reward.reward_func cleanly
+# Verify Miles load_function resolves model_training.miles_reward.reward_func cleanly for tool_call AND android_gxml
 rm_fn = load_function("model_training.miles_reward.reward_func")
 s_test = SimpleNamespace(
     response="<|tool_call_start|>[ping(host='1.1.1.1')]<|tool_call_end|>",
@@ -118,6 +122,21 @@ s_test = SimpleNamespace(
 sc = asyncio.run(rm_fn(None, s_test))
 print(f"[preflight] miles load_function + LFM2.5 tool-call reward score={sc}")
 assert sc == 1.0
+
+s_gxml = SimpleNamespace(
+    response='{"action":"click_id","id":2,"label":"Search"}',
+    label={"action": "click_id", "id": 1, "label": "Search", "acceptable_alt_ids": [2]},
+    metadata={"task_type": "android_gxml", "valid_ids": [1, 2], "id_labels": {"1": "Search", "2": "Search"}, "must_not_complete": True},
+)
+sc_gxml = asyncio.run(rm_fn(None, s_gxml))
+s_gxml_bad = SimpleNamespace(
+    response='{"action":"terminate","status":"done"}',
+    label={"action": "click_id", "id": 1, "label": "Search"},
+    metadata={"task_type": "android_gxml", "valid_ids": [1, 2], "must_not_complete": True},
+)
+sc_gxml_bad = asyncio.run(rm_fn(None, s_gxml_bad))
+print(f"[preflight] android_gxml reward alt_score={sc_gxml} premature_terminate_score={sc_gxml_bad}")
+assert sc_gxml == 1.0 and sc_gxml_bad == -1.0
 print("[preflight] ALL PREFLIGHT CHECKS PASSED!")
 PYEOF
 

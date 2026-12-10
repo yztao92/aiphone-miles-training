@@ -1,0 +1,166 @@
+{
+  "dataset_version": "miles_global_v3",
+  "gui_format": "grouped_xml",
+  "schema_version": "gxml_v2",
+  "created_utc": "2026-12-10T10:24:55Z",
+  "git_commit": "7536ade9025d2ef7fbde06a8e84db64720f9e53b",
+  "config": {
+    "ratios": {
+      "tool_call": 0.3,
+      "multi_turn": 0.25,
+      "android_gxml": 0.45
+    },
+    "val_ratio": 0.05,
+    "seed": 2026,
+    "max_sft_total": 0,
+    "max_rl_total": 0,
+    "cli_args": {
+      "version": "v3",
+      "gui_format": null,
+      "out_dir": null,
+      "raw_ir_dir": "model_training/data/raw_ui_ir/android_control",
+      "reuse_shards_dir": null,
+      "ac_shards": "0-19",
+      "ac_workers": 8,
+      "ac_max_episodes_per_shard": 0,
+      "skip_toolace": false,
+      "skip_when2call": false,
+      "skip_apigen_mt": false,
+      "include_toucan": true,
+      "toucan_max_rows": 10000,
+      "include_xlam": false,
+      "xlam_max_rows": 12000,
+      "ratio_tool": 0.3,
+      "ratio_mt": 0.25,
+      "ratio_t3a": 0.45,
+      "ratio_gui": null,
+      "max_sft_total": 0,
+      "max_rl_total": 0,
+      "val_ratio": 0.05,
+      "seed": 2026,
+      "force": false,
+      "resolved_out_dir": "model_training/data/miles_global_v3",
+      "resolved_gui_format": "grouped_xml"
+    }
+  },
+  "files": {
+    "sft_train": {
+      "filename": "sft_train.jsonl",
+      "rows": 39082,
+      "bytes": 263189005,
+      "sha256": "b89b4cbd9fa1acd4d4f1cd6c402efb3629e3178b7d88f38d3f87509c6c200f8a"
+    },
+    "sft_val": {
+      "filename": "sft_val.jsonl",
+      "rows": 2083,
+      "bytes": 14029150,
+      "sha256": "008f0edcc6de2d459625d0828063bf8230a5c07241ebaf9f4dc72f41ee101c5c"
+    },
+    "sft_smoke_128": {
+      "filename": "sft_smoke_128.jsonl",
+      "rows": 128,
+      "bytes": 824498,
+      "sha256": "ab0080bb590d1b70ec171d97db50122f9629737a905df95e55bdae3f3581d723"
+    },
+    "rl_train": {
+      "filename": "rl_train.jsonl",
+      "rows": 70423,
+      "bytes": 569858141,
+      "sha256": "44e30e6423acabd30a71541d93b5eac8123246d86a6c1ab42bcc2530a19b13f4"
+    },
+    "rl_val": {
+      "filename": "rl_val.jsonl",
+      "rows": 3720,
+      "bytes": 30079185,
+      "sha256": "ab4b8a8e802e9a4acfec68dbe60c3188804c94487562426383007e74dc5864f5"
+    },
+    "rl_smoke_128": {
+      "filename": "rl_smoke_128.jsonl",
+      "rows": 128,
+      "bytes": 853603,
+      "sha256": "406fc842625e213263e515e1aab6fa861c47f66eac20f452715584eeefcdbc50"
+    },
+    "dpo_train": {
+      "filename": "dpo_train.jsonl",
+      "rows": 8451,
+      "bytes": 31511937,
+      "sha256": "2562ef97906277aa85ea87d166a1bd20d3227b9c7ac1a3cba9812932a0b1807e"
+    },
+    "dpo_val": {
+      "filename": "dpo_val.jsonl",
+      "rows": 441,
+      "bytes": 1625923,
+      "sha256": "702b0896c2d36802527f92687dc9518df40d8db773de2bb681d1b31adc1c3af1"
+    }
+  },
+  "health_metrics": {
+    "gui_format": "grouped_xml",
+    "gui_bucket": "android_gxml",
+    "schema_version": "gxml_v2",
+    "pruner_hash": "193a9bd17f57",
+    "prompt_hash": "520da9963fdf",
+    "parallel_share_sft": 30.82,
+    "parallel_share_rl": 23.91,
+    "bucket1_call_share_sft": 68.03,
+    "bucket1_call_share_rl": 68.0,
+    "mt_source_share_sft": {
+      "apigen_mt": 39.08,
+      "toolace": 7.54,
+      "toucan": 53.38
+    },
+    "mt_source_share_rl": {
+      "apigen_mt": 51.93,
+      "toolace": 5.33,
+      "toucan": 42.73
+    },
+    "t3a_infeasible_pct": 0.0,
+    "t3a_infeasible_pct_rl": 0.0,
+    "t3a_infeasible_unique_goals": 0,
+    "t3a_infeasible_unique_goals_sft": 0,
+    "t3a_infeasible_unique_goals_rl": 0,
+    "t3a_stale_wait_infeasible_count": 0,
+    "t3a_click_alts_coverage_pct": 0.0,
+    "gxml_infeasible_pct": 1.73,
+    "gxml_infeasible_pct_rl": 1.74,
+    "gxml_infeasible_unique_goals": 237,
+    "gxml_click_alts_coverage_pct": 1.25,
+    "gui_prompt_char_stats": {
+      "count": 31714,
+      "min": 119,
+      "p50": 564,
+      "p95": 916,
+      "max": 1380,
+      "mean": 584.49
+    },
+    "gui_est_tok_stats": {
+      "count": 31714,
+      "min": 16,
+      "p50": 155,
+      "p95": 311,
+      "max": 433,
+      "mean": 167.08
+    },
+    "apigen_abstain_count": 12,
+    "apigen_abstain_count_total": 13,
+    "dpo_train_count": 8451,
+    "dpo_val_count": 441,
+    "zero_overlap_gates": {
+      "sft_train_val_prompt_overlap": 0,
+      "rl_train_val_prompt_overlap": 0,
+      "dpo_train_val_prompt_overlap": 0,
+      "dpo_train_vs_sft_rl_val_overlap": 0,
+      "dpo_val_vs_sft_rl_train_overlap": 0,
+      "sft_rl_cross_train_val_overlap": 0,
+      "all_zero": true
+    }
+  },
+  "leak_guard_index": {
+    "bfcl_exact_prompts": 2076,
+    "tau2_exact_prompts": 510,
+    "tau2_order_ids": 116,
+    "tau2_user_ids": 66,
+    "tau2_res_ids": 50
+  },
+  "pruner_hash": "193a9bd17f57",
+  "prompt_hash": "520da9963fdf"
+}

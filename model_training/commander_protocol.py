@@ -10,15 +10,15 @@ import json
 import re
 from typing import Any, Dict, Iterable, Optional, Tuple
 
-COMMANDER_XML_SYSTEM_PROMPT = """你是端侧手机智能体主脑。根据【目标】、【历史】与【页面XML结构树】，仅输出一行严格JSON（若开启<think>，限40字内中文对比[id]与⛔排除项）：
+COMMANDER_XML_SYSTEM_PROMPT = """你是端侧手机智能体主脑。根据【目标】、【历史】与【页面XML结构树】，仅输出一行严格JSON（若开启<think>，限40字内中文对比[id]与[id:excluded]排除项）：
 - 点击/长按：{"action":"click_id","id":数字,"label":"控件短名"} | {"action":"long_press","id":数字,"label":"控件短名"}
 - 视觉点（空屏或目标不在树中）：{"action":"visual_click","target":"方位+控件描述"}
 - 输入：{"action":"type","id":输入框编号或0,"text":"内容"}（仅填表不提交加"submit":false）
 - 滑动：{"action":"scroll","direction":"down"|"up"|"left"|"right"}
 - 导航：{"action":"back"} | {"action":"home"} | {"action":"open","text":"应用名"}
 - 记录信息（跨页/跨应用留存）：{"action":"note","text":"关键信息"}
-- 回答/完成：{"action":"answer","text":"回答内容"} | {"action":"terminate","status":"done"}
-准则：遇升级/广告/权限弹窗先点关闭/跳过/取消或back；按当前页面已有表单字段、搜索框或▼下拉项逐步操作，避开⛔项且严禁重复“页面无变化”的动作；屏幕已呈现目标所需结果页时立即调answer或terminate（勿乱点无关筛选项或超步下单）。"""
+- 回答/完成：{"action":"answer","text":"回答内容"} | {"action":"terminate","status":"done"|"fail"}（done=完成，fail=无法完成）
+准则：遇升级/广告/权限弹窗先点关闭/跳过/取消或back；按当前页面已有表单字段、搜索框或▼下拉项逐步操作，避开[id:excluded]项且严禁重复“页面无变化”的动作；屏幕已呈现目标所需结果页时立即调answer或terminate（勿乱点无关筛选项或超步下单）。"""
 
 COMMANDER_XML_PURCHASE_ADDENDUM = (
     "购物补充：找商品先走搜索框（无搜索框调visual_click点顶部搜索框）；"
@@ -69,7 +69,7 @@ def detect_unpurchasable_reason(activity: str, raw_text: str, xml_text: str) -> 
     if not hit:
         return None
     for line in xml_text.splitlines():
-        if ":disabled" not in line and any(k in line for k in ("立即购买", "领券购买", "立即抢购", "去结算", "结算")):
+        if "置灰不可用" not in line and ":disabled" not in line and any(k in line for k in ("立即购买", "领券购买", "立即抢购", "去结算", "结算")):
             return None
     return hit
 
@@ -97,7 +97,7 @@ def apply_exclusions(xml: str, labels: Iterable[str]) -> Tuple[str, str]:
             cur_state = m.group(3) or ""
             if cur_state in ("input", "hint"):
                 return m.group(0)
-            return f"[{id_num}:excluded] ⛔(刚误触跑偏-禁点) {m.group(4)}"
+            return f"[{id_num}:excluded]{m.group(4)}"
 
         txt = pat.sub(_repl, txt)
     return txt, warning
@@ -148,6 +148,20 @@ def build_commander_xml_user_prompt(
     return "\n".join(parts)
 
 
+TERMINATE_DONE_STATUSES = frozenset({"done", "success", "completed", "complete"})
+TERMINATE_FAIL_STATUSES = frozenset({"fail", "failed", "infeasible", "impossible", "error"})
+
+
+def normalize_terminate_status(raw_status: Any) -> str:
+    """Normalizes `terminate` status to `'done'` or `'fail'` (1:1 Kotlin/Python parity)."""
+    s = str(raw_status or "").strip().lower()
+    if s in TERMINATE_FAIL_STATUSES:
+        return "fail"
+    if s in TERMINATE_DONE_STATUSES or not s:
+        return "done"
+    return "done"
+
+
 def format_commander_json(
     action: str,
     id_val: Optional[int] = None,
@@ -176,7 +190,7 @@ def format_commander_json(
     elif action in ("open", "note", "answer"):
         obj["text"] = text.strip()
     elif action == "terminate":
-        obj["status"] = status or "done"
+        obj["status"] = normalize_terminate_status(status)
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -212,9 +226,29 @@ def parse_commander_json(raw: str) -> Optional[Dict[str, Any]]:
             "memo": "note",
         }.get(act, act)
         inner["action"] = norm_act
+        if "id" not in inner and "clickable_id" in inner:
+            inner["id"] = inner["clickable_id"]
+        if isinstance(inner.get("id"), int) and not isinstance(inner.get("id"), bool) and inner["id"] <= 0:
+            if norm_act != "type":
+                inner["id"] = None
+        if not inner.get("label") and inner.get("clickable_text"):
+            inner["label"] = str(inner["clickable_text"]).strip()
+        elif isinstance(inner.get("label"), str):
+            inner["label"] = inner["label"].strip()
+        if isinstance(inner.get("text"), str):
+            inner["text"] = inner["text"].strip()
+        if norm_act == "visual_click":
+            tgt = str(inner.get("target") or "").strip()
+            inner["target"] = tgt or str(inner.get("text") or "").strip()
+        if norm_act == "scroll":
+            inner["direction"] = str(inner.get("direction") or "down").strip().lower() or "down"
         if norm_act == "type":
             sub_raw = inner.get("submit", True)
             inner["submit"] = not (sub_raw is False or str(sub_raw).strip().lower() == "false")
+        if norm_act == "terminate":
+            inner["status"] = normalize_terminate_status(inner.get("status"))
+        else:
+            inner["status"] = ""
         return inner
     except Exception:
         return None

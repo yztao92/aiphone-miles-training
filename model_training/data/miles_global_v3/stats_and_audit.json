@@ -1,0 +1,249 @@
+{
+  "dataset_version": "miles_global_v3",
+  "gui_format": "grouped_xml",
+  "schema_version": "gxml_v2",
+  "pruner_hash": "193a9bd17f57",
+  "prompt_hash": "520da9963fdf",
+  "counts": {
+    "raw_unique_items_by_bucket": {
+      "tool_call": 23234,
+      "multi_turn": 10303,
+      "android_gxml": 67851
+    },
+    "raw_rl_pool_by_bucket": {
+      "tool_call": 22269,
+      "multi_turn": 28279,
+      "android_gxml": 67851
+    },
+    "raw_dpo_pool": 8987,
+    "stale_t3a_wait_infeasible_filtered": 0,
+    "t3a_infeasible_refreshed": 0,
+    "apigen_stale_abstain_reclassified": 0,
+    "sft_train": 39082,
+    "sft_val": 2083,
+    "sft_smoke_128": 128,
+    "rl_train": 70423,
+    "rl_val": 3720,
+    "rl_smoke_128": 128,
+    "dpo_train": 8451,
+    "dpo_val": 441
+  },
+  "sft_train_bucket_counts": {
+    "multi_turn": 9788,
+    "android_gxml": 17616,
+    "tool_call": 11678
+  },
+  "sft_train_bucket_pct": {
+    "android_gxml": 45.07,
+    "multi_turn": 25.04,
+    "tool_call": 29.88
+  },
+  "sft_train_sources": {
+    "toucan": 7497,
+    "android_control_gxml": 17616,
+    "when2call": 4817,
+    "apigen_mt": 3825,
+    "toolace": 5327
+  },
+  "sft_train_subtypes": {
+    "toucan_mt": 1571,
+    "gxml_click_id": 10296,
+    "toucan_parallel": 2040,
+    "gxml_infeasible": 305,
+    "when2call_call": 1487,
+    "apigen_mt_retail": 2550,
+    "toolace_parallel": 2009,
+    "toucan_mt_parallel": 2101,
+    "toucan_mt_error_recovery": 1553,
+    "toolace_single": 2176,
+    "gxml_open": 1452,
+    "gxml_back": 766,
+    "apigen_mt_airline": 1275,
+    "toolace_no_tool": 404,
+    "gxml_scroll": 2577,
+    "when2call_abstain": 1160,
+    "gxml_complete": 724,
+    "gxml_type": 1463,
+    "when2call_direct": 480,
+    "when2call_clarify": 1690,
+    "toucan_single": 232,
+    "toolace_mt": 689,
+    "toolace_mt_parallel": 49,
+    "gxml_long_press": 26,
+    "gxml_home": 7
+  },
+  "rl_train_bucket_counts": {
+    "android_gxml": 31714,
+    "multi_turn": 17632,
+    "tool_call": 21077
+  },
+  "rl_train_bucket_pct": {
+    "android_gxml": 45.03,
+    "multi_turn": 25.04,
+    "tool_call": 29.93
+  },
+  "rl_train_sources": {
+    "android_control_gxml": 31714,
+    "apigen_mt": 9157,
+    "toolace": 8949,
+    "when2call": 8970,
+    "toucan": 11633
+  },
+  "rl_train_subtypes": {
+    "gxml_back": 1380,
+    "apigen_mt_clarify": 2484,
+    "toolace_parallel_call": 3652,
+    "when2call_clarify": 3197,
+    "gxml_scroll": 4643,
+    "gxml_click_id": 18503,
+    "gxml_type": 2634,
+    "toolace_single_call": 4776,
+    "toucan_parallel_call": 5604,
+    "when2call_call": 2687,
+    "gxml_complete": 1312,
+    "apigen_mt_tool": 6661,
+    "gxml_open": 2635,
+    "toucan_mt_call": 4405,
+    "when2call_abstain": 2186,
+    "gxml_infeasible": 552,
+    "toucan_single_call": 412,
+    "toucan_error_recovery_call": 1212,
+    "when2call_direct": 900,
+    "toolace_clarify": 290,
+    "toolace_abstain": 85,
+    "toolace_direct": 146,
+    "gxml_long_press": 43,
+    "apigen_mt_abstain": 12,
+    "gxml_home": 12
+  },
+  "dpo_train_subtypes": {
+    "when2call_dpo_call_vs_abstain": 984,
+    "when2call_dpo_clarify_vs_abstain": 964,
+    "when2call_dpo_call_vs_direct": 881,
+    "when2call_dpo_clarify_vs_call": 967,
+    "when2call_dpo_clarify_vs_direct": 864,
+    "when2call_dpo_abstain_vs_call": 671,
+    "when2call_dpo_abstain_vs_clarify": 690,
+    "when2call_dpo_clarify_vs_clarify": 117,
+    "when2call_dpo_direct_vs_clarify": 282,
+    "when2call_dpo_abstain_vs_direct": 563,
+    "when2call_dpo_call_vs_clarify": 935,
+    "when2call_dpo_direct_vs_direct": 235,
+    "when2call_dpo_direct_vs_call": 258,
+    "when2call_dpo_abstain_vs_abstain": 40
+  },
+  "rl_smoke_128_bucket_counts": {
+    "multi_turn": 32,
+    "android_gxml": 58,
+    "tool_call": 38
+  },
+  "rl_smoke_128_bucket_pct": {
+    "android_gxml": 45.31,
+    "multi_turn": 25.0,
+    "tool_call": 29.69
+  },
+  "rl_smoke_128_subtypes": {
+    "toucan_parallel_call": 6,
+    "gxml_complete": 7,
+    "toolace_single_call": 7,
+    "gxml_infeasible": 6,
+    "gxml_scroll": 6,
+    "gxml_back": 7,
+    "when2call_clarify": 3,
+    "toucan_single_call": 3,
+    "toolace_abstain": 7,
+    "apigen_mt_clarify": 4,
+    "gxml_home": 7,
+    "when2call_abstain": 3,
+    "apigen_mt_tool": 3,
+    "gxml_long_press": 6,
+    "gxml_open": 6,
+    "toucan_error_recovery_call": 3,
+    "toolace_direct": 4,
+    "toolace_parallel_call": 7,
+    "apigen_mt_abstain": 4,
+    "toucan_mt_call": 3,
+    "gxml_type": 6,
+    "gxml_click_id": 7,
+    "when2call_direct": 3,
+    "when2call_call": 3,
+    "toolace_clarify": 7
+  },
+  "health_metrics": {
+    "gui_format": "grouped_xml",
+    "gui_bucket": "android_gxml",
+    "schema_version": "gxml_v2",
+    "pruner_hash": "193a9bd17f57",
+    "prompt_hash": "520da9963fdf",
+    "parallel_share_sft": 30.82,
+    "parallel_share_rl": 23.91,
+    "bucket1_call_share_sft": 68.03,
+    "bucket1_call_share_rl": 68.0,
+    "mt_source_share_sft": {
+      "apigen_mt": 39.08,
+      "toolace": 7.54,
+      "toucan": 53.38
+    },
+    "mt_source_share_rl": {
+      "apigen_mt": 51.93,
+      "toolace": 5.33,
+      "toucan": 42.73
+    },
+    "t3a_infeasible_pct": 0.0,
+    "t3a_infeasible_pct_rl": 0.0,
+    "t3a_infeasible_unique_goals": 0,
+    "t3a_infeasible_unique_goals_sft": 0,
+    "t3a_infeasible_unique_goals_rl": 0,
+    "t3a_stale_wait_infeasible_count": 0,
+    "t3a_click_alts_coverage_pct": 0.0,
+    "gxml_infeasible_pct": 1.73,
+    "gxml_infeasible_pct_rl": 1.74,
+    "gxml_infeasible_unique_goals": 237,
+    "gxml_click_alts_coverage_pct": 1.25,
+    "gui_prompt_char_stats": {
+      "count": 31714,
+      "min": 119,
+      "p50": 564,
+      "p95": 916,
+      "max": 1380,
+      "mean": 584.49
+    },
+    "gui_est_tok_stats": {
+      "count": 31714,
+      "min": 16,
+      "p50": 155,
+      "p95": 311,
+      "max": 433,
+      "mean": 167.08
+    },
+    "apigen_abstain_count": 12,
+    "apigen_abstain_count_total": 13,
+    "dpo_train_count": 8451,
+    "dpo_val_count": 441,
+    "zero_overlap_gates": {
+      "sft_train_val_prompt_overlap": 0,
+      "rl_train_val_prompt_overlap": 0,
+      "dpo_train_val_prompt_overlap": 0,
+      "dpo_train_vs_sft_rl_val_overlap": 0,
+      "dpo_val_vs_sft_rl_train_overlap": 0,
+      "sft_rl_cross_train_val_overlap": 0,
+      "all_zero": true
+    }
+  },
+  "audit_gates": {
+    "sft_train_val_prompt_overlap": 0,
+    "rl_train_val_prompt_overlap": 0,
+    "dpo_train_val_prompt_overlap": 0,
+    "dpo_train_vs_sft_rl_val_overlap": 0,
+    "dpo_val_vs_sft_rl_train_overlap": 0,
+    "sft_rl_cross_train_val_overlap": 0,
+    "all_zero": true,
+    "leak_guard_index": {
+      "bfcl_exact_prompts": 2076,
+      "tau2_exact_prompts": 510,
+      "tau2_order_ids": 116,
+      "tau2_user_ids": 66,
+      "tau2_res_ids": 50
+    }
+  }
+}

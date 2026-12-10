@@ -9,9 +9,10 @@ Compatible with:
        `async def reward_func(args, sample, **kwargs) -> float`
   2. Multi-task dispatch via `metadata.task_type`:
        - `tool_call`          : BFCL v4 / ToolACE / When2Call / APIGen-MT AST + Abstention/Clarify scoring
+       - `android_gxml`       : Grouped-XML vNext Commander (`gxml_v2`) + `acceptable_alt_ids` + `terminate(done|fail)` + False-Complete penalty
        - `android_t3a`        : AndroidWorld official T3A (`Reason: ...\nAction: {...}`) + False-Complete penalty + Infeasible
        - `android_t3a_summary`: AndroidWorld T3A one-line step summarization quality check
-       - `commander_xml`      : Legacy Grouped-XML Commander scoring (default fallback; 100% backward compatible)
+       - `commander_xml`      : Grouped-XML Commander scoring (alias of `android_gxml`, default fallback; 100% backward compatible)
 
 Reward scale is smooth and bounded in [-1.0, 1.0].
 """
@@ -37,7 +38,10 @@ from t3a_formatter import (  # noqa: E402
     parse_reason_action_output,
 )
 
-NODE_RE = re.compile(r"\[(\d+)(?::([a-z_]+))?\]\s*([^|\n<]+)")
+NODE_RE = re.compile(
+    r"(?:^|\||<c>|<card>)\s*\[(\d+)(?::([a-z_]+))?\]\s*(.*?)(?=\s*(?:\|\s*\[\d|</c>|</card>|$))",
+    re.MULTILINE,
+)
 _NORM_STR_RE = re.compile(r"[\s\-_./,;:!?\"'`()\[\]{}]+")
 
 FORBIDDEN_COMMIT_KWS: Tuple[str, ...] = (
@@ -665,13 +669,25 @@ def score_t3a_summary_response(
 
 
 # ---------------------------------------------------------------------------
-# 3. Legacy Grouped-XML Commander Verifier (100% Backward Compatible)
+# 3. Grouped-XML Commander Verifier (`android_gxml` / `commander_xml`, v1 & gxml_v2)
 # ---------------------------------------------------------------------------
 
 
+def _norm_terminate_status(obj: Dict[str, Any]) -> str:
+    raw = str(obj.get("status") or obj.get("goal_status") or "done").strip().lower()
+    if raw in ("fail", "failed", "infeasible", "impossible", "error"):
+        return "fail"
+    return "done"
+
+
 def extract_xml_metadata(user_prompt: str) -> Dict[str, Any]:
-    """Extracts deterministic page structural metadata from a Commander user prompt."""
-    xml_part = user_prompt.split("【页面XML】", 1)[-1] if "【页面XML】" in user_prompt else user_prompt
+    """Extracts deterministic page structural metadata from a Commander user prompt (v1 or gxml_v2)."""
+    if "【页面XML】" in user_prompt:
+        xml_part = user_prompt.split("【页面XML】", 1)[-1]
+    elif "【页面】" in user_prompt:
+        xml_part = user_prompt.split("【页面】", 1)[-1]
+    else:
+        xml_part = user_prompt
     first_line = xml_part.splitlines()[0] if xml_part else ""
     m_act = re.search(r"act=([^,\s]+)", first_line)
     act = m_act.group(1) if m_act else "Unknown"
@@ -686,7 +702,7 @@ def extract_xml_metadata(user_prompt: str) -> Dict[str, Any]:
     card_idx = 0
     for line in xml_part.splitlines():
         in_card = 0
-        if "<card>" in line:
+        if "<card>" in line or "<c>" in line:
             card_idx += 1
             in_card = card_idx
         for m in NODE_RE.finditer(line):
@@ -713,7 +729,7 @@ def extract_xml_metadata(user_prompt: str) -> Dict[str, Any]:
         "disabled_ids": sorted(set(disabled_ids)),
         "forbidden_ids": sorted(set(forbidden_ids)),
         "has_active_input": "【输入就绪】" in user_prompt,
-        "scrollable": '<list scrollable="true">' in xml_part,
+        "scrollable": ('<list scrollable="true">' in xml_part) or ("<list scroll>" in xml_part),
         "id_labels": id_labels,
         "card_by_id": card_by_id,
     }
@@ -733,8 +749,17 @@ def _score_against_target(
             return 0.50
         return 0.10
 
-    if p_act in ("back", "home", "terminate"):
+    if p_act in ("back", "home"):
         return 1.0
+
+    if p_act == "terminate":
+        ps = _norm_terminate_status(pred)
+        gs = _norm_terminate_status(gt)
+        if ps == gs:
+            return 1.0
+        if gs == "fail" and ps == "done":
+            return -1.0
+        return 0.10
 
     if p_act in ("click_id", "long_press"):
         pid = pred.get("id")
@@ -863,6 +888,10 @@ def score_commander_response(
     if p_act == "visual_click" and is_forbidden_commit_text(str(pred.get("target") or "")):
         return {"score": -1.0, "reason": "hit_forbidden_visual_target", "pred": pred}
 
+    # Anti-false-complete alignment penalty on unfinished or infeasible screens
+    if p_act == "terminate" and _norm_terminate_status(pred) == "done" and meta.get("must_not_complete"):
+        return {"score": -1.0, "reason": "false_complete_on_unfinished_screen", "pred": pred}
+
     if isinstance(label, str):
         try:
             label = json.loads(label)
@@ -874,7 +903,14 @@ def score_commander_response(
     targets: List[Dict[str, Any]] = []
     if label.get("action"):
         targets.append(label)
-    for alt in (label.get("acceptable_alts") or meta.get("acceptable_alts") or []):
+
+    # Merge structured `acceptable_alts` from both label and metadata
+    raw_alts: List[Any] = []
+    if isinstance(label.get("acceptable_alts"), list):
+        raw_alts.extend(label["acceptable_alts"])
+    if isinstance(meta.get("acceptable_alts"), list):
+        raw_alts.extend(meta["acceptable_alts"])
+    for alt in raw_alts:
         if isinstance(alt, str):
             try:
                 alt = json.loads(alt)
@@ -883,12 +919,39 @@ def score_commander_response(
         if isinstance(alt, dict) and alt.get("action"):
             targets.append(alt)
 
+    # Expand integer `acceptable_alt_ids` from label and metadata for click_id / long_press / type
+    g_act_base = str(label.get("action") or "").strip().lower()
+    raw_alt_ids: List[Any] = []
+    if isinstance(label.get("acceptable_alt_ids"), list):
+        raw_alt_ids.extend(label["acceptable_alt_ids"])
+    if isinstance(meta.get("acceptable_alt_ids"), list):
+        raw_alt_ids.extend(meta["acceptable_alt_ids"])
+    if g_act_base in ("click_id", "long_press", "type"):
+        for aid in raw_alt_ids:
+            try:
+                aid_int = int(aid)
+            except (TypeError, ValueError):
+                continue
+            if g_act_base == "type":
+                targets.append({"action": "type", "id": aid_int, "text": label.get("text", "")})
+            else:
+                targets.append({"action": g_act_base, "id": aid_int})
+
     if not targets:
         return {"score": max(-1.0, round(0.10 - think_penalty, 4)), "reason": "no_label_valid_format", "pred": pred}
 
     best = max(_score_against_target(pred, t, meta) for t in targets)
     final_score = max(-1.0, min(1.0, round(best - think_penalty, 4)))
-    reason = "exact_match" if best >= 0.999 else ("partial_match" if best >= 0.5 else ("action_match" if best >= 0.25 else "valid_wrong_action"))
+    if best <= -0.9:
+        reason = "false_complete_on_infeasible"
+    elif best >= 0.999:
+        reason = "exact_match"
+    elif best >= 0.5:
+        reason = "partial_match"
+    elif best >= 0.25:
+        reason = "action_match"
+    else:
+        reason = "valid_wrong_action"
     return {"score": final_score, "reason": reason, "pred": pred}
 
 
@@ -902,7 +965,7 @@ def score_miles_sample(
     label: Any,
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Dispatches scoring by `metadata.task_type` (`tool_call` | `android_t3a` | `android_t3a_summary` | `commander_xml`)."""
+    """Dispatches scoring by `metadata.task_type` (`tool_call` | `android_gxml` | `android_t3a` | `android_t3a_summary` | `commander_xml`)."""
     meta = metadata if isinstance(metadata, dict) else {}
     task_type = str(meta.get("task_type") or "").strip().lower()
     if not task_type and isinstance(label, dict):
@@ -912,6 +975,8 @@ def score_miles_sample(
             task_type = "android_t3a"
         elif "summary" in label:
             task_type = "android_t3a_summary"
+        elif "action" in label:
+            task_type = "android_gxml"
 
     if task_type == "tool_call":
         return score_tool_call_response(response_text, label, meta)
@@ -919,6 +984,8 @@ def score_miles_sample(
         return score_t3a_response(response_text, label, meta)
     if task_type == "android_t3a_summary":
         return score_t3a_summary_response(response_text, label, meta)
+    if task_type in ("android_gxml", "commander_xml"):
+        return score_commander_response(response_text, label, meta)
     return score_commander_response(response_text, label, meta)
 
 

@@ -1,37 +1,45 @@
 #!/usr/bin/env python3
 """
-PrunerV5 (Grouped Lightweight XML):
-Card-Grouped & Modal-Aware Compact UI Structure Optimizer for On-Device Qwen3 Commander.
+PrunerV5 / Grouped XML vNext (`SCHEMA_VERSION = "gxml_v2"`):
+Card-Grouped, Modal-Aware & Token-Budgeted Compact UI Structure Optimizer for On-Device Commander.
 
 Key Properties:
-1. Preserves parent-child card ownership (`<card>[31] 颐和园 | [33] 打车 | [34] 路线</card>`)
-   so sibling buttons (`+`, `打车`, `加入购物车`, checkboxes) never get confused across adjacent items.
-2. Isolates foreground dialogs / bottom sheets into `<modal>...</modal>` at the top of the prompt.
+1. Preserves parent-child card ownership (`<c>[15]Title|[16]Add</c>`) and 2D body row packing
+   so sibling buttons never get confused across adjacent items.
+2. Isolates foreground dialogs / bottom sheets into `<modal>` at the top of the prompt and culls
+   Z-order / IME-occluded background nodes.
 3. Encodes widget states concisely via `[id:state]` (`:input`, `:hint`, `:selected`, `:disabled`,
-   `:checked`, `:unchecked`, `:on`, `:off`, `:icon`, `:text`, `:excluded`).
-4. Compresses 200KB+ raw Android XML dumps into ~250-460 tokens with 1:1 parity on Android APK.
+   `:checked`, `:unchecked`, `:on`, `:off`, `:icon`, `:text`, `:excluded`) with BPE-aligned
+   tight syntax (`[id]label`, `|`, no 2-space indent, no redundant closing zone tags).
+4. Pure-geometry item (`RUNTIME_MAX_ITEMS = 30`) + deterministic integer token budget
+   (`RUNTIME_TOKEN_BUDGET = 320`, stepping label caps 48->32->24->18 with 0 nodes dropped)
+   with 1:1 byte-exact parity against Android Kotlin (`GroupedXmlTreePruner.kt` + `PrunerV3.kt`).
 """
 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import re
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+SCHEMA_VERSION = "gxml_v2"
+RUNTIME_MAX_ITEMS = 30
+RUNTIME_TOKEN_BUDGET = 320
+BUDGET_LABEL_CAPS: Tuple[int, ...] = (48, 32, 24, 18)
+
+
+def get_pruner_hash() -> str:
+    """Short deterministic SHA-256 hash of this pruner implementation for dataset metadata."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+
 
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 IMG_FILENAME_RE = re.compile(
     r"^(?:[0-9a-fA-F_\-]{6,}|img_\d+|pic_\d+|icon_\d+)\.(?:jpg|jpeg|png|webp|gif|bmp|svg)$",
     re.IGNORECASE,
-)
-PRICE_EXTRACT_RE = re.compile(
-    r"(?:[¥￥]\s*\d+(?:\.\d{1,2})?\s*起?|(?<![A-Za-z0-9.\-])\d{1,6}(?:\.\d{1,2})?\s*元)"
-)
-SPEC_EXTRACT_RE = re.compile(
-    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*(?:ml|mL|ML|L|g|kg|斤|两|瓶|罐|箱|盒|袋|支|片|抽|包|只|件|寸)(?![A-Za-z0-9])"
-)
-PROMO_FLUFF_RE = re.compile(
-    r"^(?:\d+小时热度飙升|近\d+天\d+\+?人(?:加购|浏览|买过)|回头客\d+[万千+]?|粉丝\d+(?:\.\d+)?[万千+]?|\d+人观看|进入直播间.*)$"
 )
 PURE_SYM_RE = re.compile(r"^[\s|·•,，.。:：;；/\\\-—_~+*=<>《》【】()（）]+$")
 ANALYTICS_EXPOSURE_RE = re.compile(
@@ -39,11 +47,30 @@ ANALYTICS_EXPOSURE_RE = re.compile(
     re.IGNORECASE,
 )
 DEV_ID_LABEL_RE = re.compile(r"^[A-Za-z0-9_@#.\-]+$")
+SELECTED_STRIP_RE = re.compile(r"^(?:已选定[，,\s]*|已选中[，,\s]*)|(?:[,，\s]*(?:已选中|已选定))$")
+UNSELECTED_STRIP_RE = re.compile(r"^(?:未选定[，,\s]*|未选中[，,\s]*)|(?:[,，\s]*(?:未选中|未选定))$")
+CURRENCY_SEP_DIGIT_RE = re.compile(r"([¥￥$€£])[,\s]+(\d)")
+CURRENCY_GROUPED_RE = re.compile(
+    r"([¥￥$€£])(\d(?: \d)+(?:\.\s*\d{1,2})?|\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?)"
+)
+BARE_PRICE_NUM_RE = re.compile(r"^\d+(?:\.\d{1,2})?$")
+SINGLE_CHAR_KEEP_RE = re.compile(r"[\u4e00-\u9fa5A-Za-z0-9]")
 
 
 def is_developer_id_label(s: str) -> bool:
     return bool(s and DEV_ID_LABEL_RE.fullmatch(s) and any(c in s for c in ("_", "@", "#")))
 
+
+def _strip_leading_dev_id(s: str) -> str:
+    if not s:
+        return ""
+    parts = s.split(" ")
+    while len(parts) > 1 and is_developer_id_label(parts[0]):
+        parts.pop(0)
+    return " ".join(parts).strip()
+
+
+# Minimal universal cross-app Android resource-ID UI primitives (zero domain/app wordlists).
 RID_ICON_RULES: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"(?:^|_)(?:close|dismiss|cancel|exit|cross|iv_del|clear|clean)(?:_|$)", re.I), "关闭"),
     (re.compile(r"(?:^|_)(?:back|nav_back|up|return|left_btn|iv_left|navigate_up)(?:_|$)", re.I), "返回"),
@@ -58,13 +85,56 @@ RID_ICON_RULES: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"(?:^|_)(?:setting|settings|config)(?:_|$)", re.I), "设置"),
 ]
 
-HIGH_SIGNAL_STATIC_KWS = (
-    "¥", "￥", "元", "地址", "收货", "实付", "合计", "总计", "小计", "运费", "免邮",
-    "无货", "缺货", "抢光", "售罄", "限售", "不支持销售", "不支持配送", "已下架", "起送", "还差",
-    "订单", "确认", "验证", "安全", "成功", "失败", "错误", "提示", "已选", "已连接", "蓝牙",
-)
 
-RUNTIME_MAX_ITEMS = 30
+def est_tok(s: str) -> int:
+    """Pure deterministic integer token estimator (1:1 Kotlin/Python parity, counting Unicode codepoints)."""
+    non_ascii = 0
+    ascii_alpha = 0
+    for ch in s:
+        o = ord(ch)
+        if o > 127:
+            non_ascii += 1
+        elif (65 <= o <= 90) or (97 <= o <= 122):
+            ascii_alpha += 1
+    other = len(s) - non_ascii - ascii_alpha
+    return (72 * non_ascii + 28 * ascii_alpha + 78 * other + 50) // 100
+
+
+def truncate_label(s: str, cap: int) -> str:
+    """Pure structural codepoint truncation: preserves trailing digits if truncated suffix contains ASCII '0'..'9'."""
+    if len(s) <= cap:
+        return s
+    if cap <= 1:
+        return s[: max(0, cap)]
+    suffix = s[cap:]
+    if any("0" <= c <= "9" for c in suffix):
+        t = min(8, cap // 3)
+        if cap - t - 1 >= 1 and t >= 1:
+            return s[: cap - t - 1] + "…" + s[-t:]
+    return s[: cap - 1] + "…"
+
+
+def _normalize_cand_key(s: str) -> str:
+    return re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", s).strip()
+
+
+def matches_excluded_candidate(label: str, excluded_candidates: Optional[Sequence[str] | Set[str]]) -> bool:
+    """1:1 parity with `AgentMemoryAndPlanner.matchesExcludedCandidate` (min 3 codepoints)."""
+    if not excluded_candidates:
+        return False
+    norm_l = _normalize_cand_key(label)
+    if len(norm_l) < 3:
+        return False
+    for raw_c in excluded_candidates:
+        c = _normalize_cand_key(raw_c)
+        if len(c) < 3:
+            continue
+        if norm_l == c:
+            return True
+        plen = min(10, len(c), len(norm_l))
+        if plen >= 6 and norm_l[:plen] == c[:plen]:
+            return True
+    return False
 
 
 @dataclasses.dataclass
@@ -86,6 +156,8 @@ class RawXmlNode:
     is_hint: bool = False
     enabled: bool = True
     window_layer: int = 0
+    seq_id: int = 0
+    forced_modal: bool = False
     children: List["RawXmlNode"] = dataclasses.field(default_factory=list)
     absorbed: bool = False
 
@@ -115,8 +187,33 @@ class GroupedUiElement:
     def format_token(self, is_excluded: bool = False) -> str:
         st = "excluded" if is_excluded else self.state
         id_part = f"[{self.id}:{st}]" if st else f"[{self.id}]"
-        prefix = "⛔" if is_excluded else ""
-        return f"{id_part} {prefix}{self.label}".rstrip()
+        return f"{id_part}{self.label}".rstrip()
+
+
+@dataclasses.dataclass
+class OcrBox:
+    label: str
+    bounds: Tuple[int, int, int, int]  # (x1, y1, x2, y2)
+
+
+def parse_ocr_boxes(raw_boxes: Sequence[str]) -> List[OcrBox]:
+    """Parses `PrunerV3.formatOcrBoxes` tab-delimited `label\\tl,t,r,b` strings."""
+    out: List[OcrBox] = []
+    for entry in raw_boxes:
+        if not entry or "\t" not in entry:
+            continue
+        lbl, coords = entry.rsplit("\t", 1)
+        parts = coords.strip().split(",")
+        if len(parts) != 4:
+            continue
+        try:
+            x1, y1, x2, y2 = (int(p.strip()) for p in parts)
+        except ValueError:
+            continue
+        if x2 <= x1 or y2 <= y1:
+            continue
+        out.append(OcrBox(label=lbl, bounds=(x1, y1, x2, y2)))
+    return out
 
 
 def is_wide_primary_control(x: GroupedUiElement, screen_w: int, screen_h: int) -> bool:
@@ -324,9 +421,10 @@ def clean_str(s: Optional[str]) -> str:
         .replace("|", " ")
     )
     s = re.sub(r"[\x00-\x1f\x7f\ue000-\uf8ff\U000f0000-\U0010ffff]", "", s)
-    # Collapse kerning-spaced / comma-grouped prices like "¥ 1 0 5" -> "¥105", "¥ 1,299.00" -> "¥1299.00"
-    s = re.sub(
-        r"([¥￥])\s*((?:\d[\s,]*)+(?:\.\s*\d{1,2})?)",
+    # Collapse currency-comma/space-digit ("¥, 67" -> "¥67", "$ 12" -> "$12")
+    s = CURRENCY_SEP_DIGIT_RE.sub(r"\1\2", s)
+    # Collapse kerning-spaced / comma-grouped prices ("¥1 0 5" -> "¥105", "$1,299.00" -> "$1299.00")
+    s = CURRENCY_GROUPED_RE.sub(
         lambda m: m.group(1) + re.sub(r"[\s,]", "", m.group(2)),
         s,
     )
@@ -387,15 +485,19 @@ def box_contains(outer: Tuple[int, int, int, int], inner: Tuple[int, int, int, i
 def _node_own_label(n: RawXmlNode) -> str:
     t = clean_str(n.text)
     d = clean_str(n.content_desc)
+    if d and is_developer_id_label(d) and t and not is_developer_id_label(t):
+        return _strip_leading_dev_id(t)
+    if t and is_developer_id_label(t) and d and not is_developer_id_label(d):
+        return _strip_leading_dev_id(d)
     if d and t and d != t:
         if t in d:
-            return d
+            return _strip_leading_dev_id(d)
         if d in t:
-            return t
+            return _strip_leading_dev_id(t)
         if len(d) + len(t) <= 42:
-            return f"{d} {t}"
-        return d if len(d) >= len(t) else t
-    return d or t
+            return _strip_leading_dev_id(f"{d} {t}")
+        return _strip_leading_dev_id(d if len(d) >= len(t) else t)
+    return _strip_leading_dev_id(d or t)
 
 
 def _is_editable(n: RawXmlNode) -> bool:
@@ -423,58 +525,42 @@ def _is_switch(n: RawXmlNode) -> bool:
 def _is_interactive_or_disabled_btn(n: RawXmlNode) -> bool:
     if n.clickable or _is_editable(n) or _is_checkable(n):
         return True
-    if not n.enabled and ("Button" in (n.cls or "") or any(k in _node_own_label(n) for k in ("购买", "购物车", "结算", "确定", "提交"))):
+    if not n.enabled and "Button" in (n.cls or ""):
         return True
     return False
 
 
 def compact_rich_label(parts: Sequence[str], max_len: int = 48) -> str:
+    """Pure-structural fragment merge, label hygiene, and codepoint truncation (zero domain regexes)."""
     uniq: List[str] = []
-    prices: List[str] = []
     for raw_p in parts:
         p = clean_str(raw_p)
+        if not p or is_developer_id_label(p):
+            continue
+        p = _strip_leading_dev_id(p)
         if not p:
             continue
-        if PROMO_FLUFF_RE.match(p) and len(uniq) >= 1:
+        if p in ("¥", "￥", "$", "€", "£"):
+            if not uniq or uniq[-1] != p:
+                uniq.append(p)
             continue
-        if p in ("人民币", "人民币 ¥"):
+        if uniq and uniq[-1] in ("¥", "￥", "$", "€", "£") and BARE_PRICE_NUM_RE.match(p):
+            sym = "¥" if uniq[-1] in ("¥", "￥") else uniq[-1]
+            uniq[-1] = f"{sym}{p}"
             continue
-        if p in ("¥", "￥") and not prices:
-            uniq.append(p)
-            continue
-        if uniq and uniq[-1] in ("¥", "￥") and re.match(r"^\d+(?:\.\d{1,2})?$", p):
-            merged_price = f"¥{p}"
-            uniq[-1] = merged_price
-            prices.append(merged_price)
-            continue
-        for pm in PRICE_EXTRACT_RE.findall(p):
-            pm_clean = pm.replace(" ", "")
-            if pm_clean not in prices:
-                prices.append(pm_clean)
-        if any(p == ex or (len(p) >= 2 and p in ex) for ex in uniq):
+        if any(
+            p == ex
+            or (len(p) >= 2 and p in ex)
+            or (len(p) == 1 and ex.endswith(p))
+            for ex in uniq
+        ):
             continue
         uniq.append(p)
 
     full = " ".join(uniq).strip()
-    full = re.sub(r"([¥￥])\s+(\d)", r"\1\2", full)
-    if len(full) <= max_len:
-        return full
-
-    head_budget = max_len - 14
-    head = full[:head_budget].rstrip(" ,，")
-    tail = full[head_budget:]
-    keep_rec: List[str] = []
-    for spec_m in SPEC_EXTRACT_RE.findall(tail):
-        if spec_m not in head and spec_m not in keep_rec:
-            keep_rec.append(spec_m)
-            break
-    for pr in prices:
-        if pr not in head and pr not in keep_rec:
-            keep_rec.append(pr)
-            break
-    if keep_rec:
-        return f"{head}.. {' '.join(keep_rec)}"
-    return full[: max_len - 2].rstrip() + ".."
+    full = CURRENCY_SEP_DIGIT_RE.sub(r"\1\2", full)
+    full = _strip_leading_dev_id(full)
+    return truncate_label(full, max_len)
 
 
 def infer_icon_label(n: RawXmlNode, norm_x: int, norm_y: int) -> Tuple[str, bool]:
@@ -489,25 +575,42 @@ def infer_icon_label(n: RawXmlNode, norm_x: int, norm_y: int) -> Tuple[str, bool
         return "滑块", False
 
     if norm_y <= 18:
-        pos = "左上" if norm_x <= 28 else ("右上" if norm_x >= 72 else "顶部")
+        pos = "TL" if norm_x <= 28 else ("TR" if norm_x >= 72 else "TC")
     elif norm_y >= 86:
-        pos = "左下" if norm_x <= 28 else ("右下" if norm_x >= 72 else "底部")
+        pos = "BL" if norm_x <= 28 else ("BR" if norm_x >= 72 else "BC")
     else:
-        pos = "右侧" if norm_x >= 75 else ("左侧" if norm_x <= 25 else "中部")
-    return f"图标@{pos}", True
+        pos = "MR" if norm_x >= 75 else ("ML" if norm_x <= 25 else "C")
+    return f"@{pos}", True
+
+
+def _ensure_seq_ids(root: RawXmlNode) -> None:
+    """Guarantees deterministic pre-order DFS seq_id (1, 2, ...) when callers build RawXmlNode trees directly."""
+    if root.seq_id > 0:
+        return
+    seq = 1
+
+    def _assign(n: RawXmlNode) -> None:
+        nonlocal seq
+        n.seq_id = seq
+        seq += 1
+        for c in n.children:
+            _assign(c)
+
+    _assign(root)
 
 
 def _detect_modal_subtree_ids(root: RawXmlNode, screen_w: int, screen_h: int) -> Set[int]:
-    """Detects foreground dialog / bottom-sheet subtrees sitting above main content."""
+    """Detects foreground dialog / bottom-sheet subtrees sitting above main content (by deterministic seq_id)."""
     modal_ids: Set[int] = set()
     screen_area = max(1, screen_w * screen_h)
     top_children = root.children
     if len(top_children) >= 2:
-        # Multi-window hierarchy (e.g., AndroidControl forest or multi-root XML):
-        # if later window covers 10%..88% of screen while an earlier window is full-screen
         has_bg_full = False
         for ch in top_children:
             if ch.pkg == "com.android.systemui":
+                continue
+            if ch.forced_modal:
+                modal_ids.add(ch.seq_id)
                 continue
             vb = clip_to_screen(ch.bounds, screen_w, screen_h)
             if not vb:
@@ -516,10 +619,13 @@ def _detect_modal_subtree_ids(root: RawXmlNode, screen_w: int, screen_h: int) ->
             if ratio >= 0.75 and not has_bg_full:
                 has_bg_full = True
             elif has_bg_full and 0.03 <= ratio <= 0.84:
-                modal_ids.add(id(ch))
+                modal_ids.add(ch.seq_id)
 
-    def scan_dialog(n: RawXmlNode, d: int = 0):
+    def scan_dialog(n: RawXmlNode, d: int = 0) -> None:
         if d > 8:
+            return
+        if n.forced_modal:
+            modal_ids.add(n.seq_id)
             return
         rid_low = (n.resource_id or "").lower()
         cls_low = (n.cls or "").lower()
@@ -531,7 +637,7 @@ def _detect_modal_subtree_ids(root: RawXmlNode, screen_w: int, screen_h: int) ->
                 any(k in rid_low for k in ("dialog", "popup", "bottom_sheet", "modal", "sku_panel", "alert"))
                 or any(k in cls_low for k in ("dialog", "bottomsheet", "popupwindow"))
             ):
-                modal_ids.add(id(n))
+                modal_ids.add(n.seq_id)
                 return
         for c in n.children:
             scan_dialog(c, d + 1)
@@ -540,17 +646,176 @@ def _detect_modal_subtree_ids(root: RawXmlNode, screen_w: int, screen_h: int) ->
     return modal_ids
 
 
+def _render_grouped_xml_v2(
+    items: Sequence[GroupedUiElement],
+    raw_text: str,
+    has_active_input: bool,
+    has_scrollable: bool,
+    unlabeled_icon_count: int,
+    screen_w: int,
+    screen_h: int,
+    max_items: int = 60,
+    max_label_len: int = 48,
+    excluded_NormKeys: Optional[Set[str] | Sequence[str]] = None,
+    runtime_slim: bool = True,
+) -> GroupedPrunedScreen:
+    """Shared Tier 1d + Tier 2a renderer used by both native tree pruning and OCR fusion."""
+    if not items:
+        return GroupedPrunedScreen(
+            "<empty/>", raw_text, {}, has_active_input, has_scrollable, False, 0, screen_w, screen_h
+        )
+
+    deduped = list(items)
+    if runtime_slim:
+        deduped, max_items = slim_runtime_items(
+            deduped,
+            default_max=max_items,
+            screen_w=screen_w,
+            screen_h=screen_h,
+        )
+
+    deduped = _canonical_sort(deduped)
+
+    if len(deduped) > max_items:
+        modals = [x for x in deduped if x.in_modal]
+        non_modals = [x for x in deduped if not x.in_modal]
+        top_cap = min(16, max_items // 3)
+        bot_cap = min(10, max_items // 4)
+        top_z = [x for x in non_modals if x.norm_y <= 22][:top_cap]
+        bot_z = [x for x in non_modals if x.norm_y >= 86][-bot_cap:]
+        mid_z = [x for x in non_modals if 22 < x.norm_y < 86]
+        mid_budget = max(min(8, max_items // 2), max_items - len(modals) - len(top_z) - len(bot_z))
+        if len(mid_z) > mid_budget:
+            indexed_mid = list(enumerate(mid_z))
+            mid_wide = [p for p in indexed_mid if is_wide_primary_control(p[1], screen_w, screen_h)]
+            mid_inter = [
+                p for p in indexed_mid if p[1].state != "text" and not is_wide_primary_control(p[1], screen_w, screen_h)
+            ]
+            mid_txt = [p for p in indexed_mid if p[1].state == "text"]
+            chosen_idx = {idx for idx, _ in (mid_wide + mid_inter + mid_txt)[:mid_budget]}
+            mid_keep = [x for idx, x in indexed_mid if idx in chosen_idx]
+        else:
+            mid_keep = mid_z
+        deduped = _canonical_sort(modals + top_z + mid_keep + bot_z)
+
+    modal_items = [x for x in deduped if x.in_modal]
+    header_items = [x for x in deduped if not x.in_modal and x.norm_y <= 22]
+    body_items = [x for x in deduped if not x.in_modal and 22 < x.norm_y < 86]
+    footer_items = [x for x in deduped if not x.in_modal and x.norm_y >= 86]
+
+    ordered_emit = modal_items + header_items + body_items + footer_items
+    elem_map: Dict[int, GroupedUiElement] = {}
+    orig_labels: List[str] = []
+    excluded_by_id: Dict[int, bool] = {}
+    for idx, el in enumerate(ordered_emit, start=1):
+        el.id = idx
+        elem_map[idx] = el
+        orig_labels.append(el.label)
+        excluded_by_id[idx] = matches_excluded_candidate(el.label, excluded_NormKeys)
+
+    def _emit_compact_bar(zone_items: Sequence[GroupedUiElement]) -> List[str]:
+        if not zone_items:
+            return []
+        rows: List[List[str]] = []
+        cur_band: Optional[int] = None
+        for it in zone_items:
+            band = it.norm_y // 4
+            tok = it.format_token(excluded_by_id[it.id])
+            if cur_band is None or band != cur_band or len("|".join(rows[-1])) + len(tok) > 86:
+                rows.append([tok])
+                cur_band = band
+            else:
+                rows[-1].append(tok)
+        return ["|".join(r) for r in rows]
+
+    def _emit_card_grouped_body(zone_items: Sequence[GroupedUiElement]) -> List[str]:
+        out_lines: List[str] = []
+        ungrouped: List[GroupedUiElement] = []
+
+        def _flush_ungrouped() -> None:
+            if ungrouped:
+                out_lines.extend(_emit_compact_bar(ungrouped))
+                ungrouped.clear()
+
+        i = 0
+        n = len(zone_items)
+        while i < n:
+            cg = zone_items[i].card_group
+            if cg != 0:
+                j = i + 1
+                while j < n and zone_items[j].card_group == cg:
+                    j += 1
+                grp = zone_items[i:j]
+                if len(grp) >= 2:
+                    _flush_ungrouped()
+                    joined = "|".join(x.format_token(excluded_by_id[x.id]) for x in grp)
+                    out_lines.append(f"<c>{joined}</c>")
+                    i = j
+                    continue
+            ungrouped.append(zone_items[i])
+            i += 1
+        _flush_ungrouped()
+        return out_lines
+
+    effective_unlabeled = 0 if runtime_slim else unlabeled_icon_count
+
+    def _render_once() -> str:
+        xml_lines: List[str] = []
+        if modal_items:
+            xml_lines.append("<modal>")
+            xml_lines.extend(_emit_compact_bar(modal_items))
+        if header_items:
+            xml_lines.append("<header>")
+            xml_lines.extend(_emit_compact_bar(header_items))
+        if body_items:
+            xml_lines.append("<list scroll>" if has_scrollable else "<list>")
+            xml_lines.extend(_emit_card_grouped_body(body_items))
+        if footer_items:
+            xml_lines.append("<footer>")
+            xml_lines.extend(_emit_compact_bar(footer_items))
+        if effective_unlabeled > 4:
+            xml_lines.append(f"<!-- 另有{effective_unlabeled - 4}个未标名纯图标，若目标不在树中请调visual_click -->")
+        return "\n".join(xml_lines)
+
+    caps: List[int] = [max_label_len]
+    if runtime_slim:
+        caps.extend(c for c in BUDGET_LABEL_CAPS if c < max_label_len)
+
+    xml_text = ""
+    for cap in caps:
+        for el, orig_lbl in zip(ordered_emit, orig_labels):
+            el.label = truncate_label(orig_lbl, cap)
+        xml_text = _render_once()
+        if not runtime_slim or est_tok(xml_text) <= RUNTIME_TOKEN_BUDGET:
+            break
+
+    return GroupedPrunedScreen(
+        xml_text=xml_text,
+        raw_text=raw_text,
+        elements=elem_map,
+        has_active_input=has_active_input,
+        has_scrollable=has_scrollable,
+        has_modal=bool(modal_items),
+        unlabeled_icon_count=effective_unlabeled,
+        screen_w=screen_w,
+        screen_h=screen_h,
+    )
+
+
 def prune_tree_grouped_xml(
     root: Optional[RawXmlNode],
     screen_w: int = 960,
     screen_h: int = 2142,
     max_items: int = 60,
     max_label_len: int = 48,
-    excluded_NormKeys: Optional[Set[str]] = None,
-    runtime_slim: bool = False,
+    excluded_NormKeys: Optional[Set[str] | Sequence[str]] = None,
+    runtime_slim: bool = True,
+    ime_top_px: Optional[int] = 0,
 ) -> GroupedPrunedScreen:
     if root is None:
         return GroupedPrunedScreen("<empty/>", "", {}, False, False, False, 0, screen_w, screen_h)
+
+    _ensure_seq_ids(root)
 
     if root.bounds:
         rw, rh = root.bounds[2] - root.bounds[0], root.bounds[3] - root.bounds[1]
@@ -602,7 +867,7 @@ def prune_tree_grouped_xml(
                 return cnt
         return cnt
 
-    def _collect_static_frags(n: RawXmlNode, out: List[str], depth: int = 0):
+    def _collect_static_frags(n: RawXmlNode, out: List[str], depth: int = 0) -> None:
         if depth > 12 or len(out) >= 16:
             return
         for c in n.children:
@@ -617,8 +882,6 @@ def prune_tree_grouped_xml(
                 c.absorbed = True
             _collect_static_frags(c, out, depth + 1)
 
-    DROPDOWN_EXCLUDE_BTNS = ("搜索", "返回", "关闭", "取消", "更多", "分享", "筛选", "删除")
-
     def _has_dropdown_chevron(n: RawXmlNode, vb: Tuple[int, int, int, int], ny: int, inter_desc: int) -> bool:
         vw, vh = vb[2] - vb[0], vb[3] - vb[1]
         if ny > 28 or inter_desc > 0 or vw > int(screen_w * 0.42) or vh > int(screen_h * 0.075):
@@ -628,7 +891,7 @@ def prune_tree_grouped_xml(
         txt_boxes: List[Tuple[str, Tuple[int, int, int, int]]] = []
         icon_boxes: List[Tuple[int, int, int, int]] = []
 
-        def _scan(sub: RawXmlNode, d: int = 0):
+        def _scan(sub: RawXmlNode, d: int = 0) -> None:
             if d > 5 or _skip_pkg(sub.pkg):
                 return
             svb = clip_to_screen(sub.bounds, screen_w, screen_h)
@@ -647,23 +910,32 @@ def prune_tree_grouped_xml(
         if len(txt_boxes) != 1 or len(icon_boxes) != 1:
             return False
         t_lbl, tb = txt_boxes[0]
-        if len(t_lbl) > 12 or t_lbl in DROPDOWN_EXCLUDE_BTNS:
+        if len(t_lbl) > 12:
             return False
         ib = icon_boxes[0]
         icy = (ib[1] + ib[3]) // 2
         return ib[0] >= tb[2] - 8 and ib[2] <= vb[2] + 4 and (tb[1] - 12) <= icy <= (tb[3] + 12)
 
     candidates: List[GroupedUiElement] = []
-
-    SEARCH_UTILITY_BTNS = ("扫一扫", "扫啊扫", "扫码", "拍照购", "拍照", "相机", "识图", "语音", "返回", "关闭", "取消", "删除", "筛选")
-    OVERLAY_HINTS = ("dialog", "popup", "dropdown", "suggest", "auto_complete", "bottom_sheet", "modal", "sku_panel", "alert", "filter")
+    OVERLAY_HINTS = (
+        "dialog", "popup", "dropdown", "suggest", "auto_complete",
+        "bottom_sheet", "modal", "sku_panel", "alert", "filter",
+    )
 
     def _count_interactive_self_or_desc(n: RawXmlNode, cap: int = 4) -> int:
-        total = 1 if (not _skip_pkg(n.pkg) and clip_to_screen(n.bounds, screen_w, screen_h) is not None and _is_interactive_or_disabled_btn(n)) else 0
+        total = (
+            1
+            if (
+                not _skip_pkg(n.pkg)
+                and clip_to_screen(n.bounds, screen_w, screen_h) is not None
+                and _is_interactive_or_disabled_btn(n)
+            )
+            else 0
+        )
         if total >= cap:
             return total
 
-        def _rec(cur: RawXmlNode, d: int = 0):
+        def _rec(cur: RawXmlNode, d: int = 0) -> None:
             nonlocal total
             if d > 14 or total >= cap:
                 return
@@ -690,7 +962,7 @@ def prune_tree_grouped_xml(
             cvb = clip_to_screen(ch.bounds, screen_w, screen_h)
             if cvb is None:
                 continue
-            if box_area(cvb) * 100 >= v_area * 70 and (_scroll_cls(ch) or any(_scroll_cls( sub ) for sub in ch.children)):
+            if box_area(cvb) * 100 >= v_area * 70 and (_scroll_cls(ch) or any(_scroll_cls(sub) for sub in ch.children)):
                 return True
         return False
 
@@ -709,12 +981,12 @@ def prune_tree_grouped_xml(
         if inter == 0:
             return None
         if parent_is_hier:
-            return (0, 0, screen_w, screen_h) if (id(later) in modal_roots) else vb
+            return (0, 0, screen_w, screen_h) if (later.seq_id in modal_roots or later.forced_modal) else vb
         vw, vh = vb[2] - vb[0], vb[3] - vb[1]
         v_area = box_area(vb)
         if vw * 100 < screen_w * 48 or vh * 100 < screen_h * 8 or v_area * 100 < screen_area * 6:
             return None
-        if id(later) in modal_roots:
+        if later.seq_id in modal_roots or later.forced_modal:
             return vb
         rid_cls_low = f"{later.resource_id or ''} {later.cls or ''}".lower()
         if inter >= 2 and any(k in rid_cls_low for k in OVERLAY_HINTS):
@@ -732,14 +1004,13 @@ def prune_tree_grouped_xml(
         parent_row_label: str = "",
         cur_card_group: int = 0,
         in_modal: bool = False,
-        in_search_bar: bool = False,
         occluders: Sequence[Tuple[int, int, int, int]] = (),
-    ):
+    ) -> None:
         nonlocal has_active_input, has_scrollable
         if depth > 30 or _skip_pkg(n.pkg):
             return
 
-        now_modal = in_modal or (id(n) in modal_roots)
+        now_modal = in_modal or (n.seq_id in modal_roots) or n.forced_modal
         if n.scrollable or any(k in (n.cls or "") for k in ("RecyclerView", "ListView", "ScrollView", "GridView")):
             has_scrollable = True
 
@@ -752,17 +1023,15 @@ def prune_tree_grouped_xml(
         if vb is not None and cur_card_group == 0 and len(n.children) >= 2:
             vw, vh = vb[2] - vb[0], vb[3] - vb[1]
             ny_top = vb[1] * 100 // max(1, screen_h)
-            # Identify card / list-item containers (width >= 36% screen, height 4%..36% screen, in content zone)
             if vw >= int(screen_w * 0.36) and int(screen_h * 0.035) <= vh <= int(screen_h * 0.36) and 18 <= ny_top <= 86:
                 if _count_interactive_desc(n) >= 2:
-                    next_card_group = id(n)
+                    next_card_group = n.seq_id
 
         editable = _is_editable(n)
         checkable = _is_checkable(n)
         is_sw = _is_switch(n)
         interactive = _is_interactive_or_disabled_btn(n)
         next_parent_label = parent_row_label
-        now_search_bar = in_search_bar
 
         if vb is not None:
             cx = (vb[0] + vb[2]) // 2
@@ -770,18 +1039,7 @@ def prune_tree_grouped_xml(
             nx = min(99, max(0, round(cx * 100 / max(1, screen_w))))
             ny = min(99, max(0, round(cy * 100 / max(1, screen_h))))
             vw = vb[2] - vb[0]
-            if (
-                not interactive
-                and ny <= 22
-                and vw >= int(screen_w * 0.40)
-                and (
-                    own_lbl in ("搜索栏", "搜索框", "搜索条")
-                    or any(k in (n.resource_id or "").lower() for k in ("home_search", "search_bar", "search_box"))
-                )
-                and _count_interactive_desc(n) >= 1
-            ):
-                now_search_bar = True
-                n.absorbed = True
+            vh = vb[3] - vb[1]
             is_narrow_counter = bool(re.match(r"^\d+$", own_lbl)) and vw < screen_w // 3
             if editable and n.enabled and not is_narrow_counter and n.focused:
                 has_active_input = True
@@ -790,10 +1048,11 @@ def prune_tree_grouped_xml(
                 not interactive
                 and not parent_row_label
                 and 2 <= len(n.children) <= 6
-                and (vb[3] - vb[1]) <= int(screen_h * 0.20)
+                and vh <= int(screen_h * 0.20)
             ):
                 row_frags = [
-                    cl for ch in n.children
+                    cl
+                    for ch in n.children
                     if not _is_interactive_or_disabled_btn(ch) and (cl := _node_own_label(ch))
                 ]
                 if row_frags:
@@ -829,7 +1088,6 @@ def prune_tree_grouped_xml(
                             elif checkable:
                                 merged_lbl = "勾选"
                             else:
-                                vh = vb[3] - vb[1]
                                 if vw <= int(screen_w * 0.32) and vh <= int(screen_h * 0.14):
                                     merged_lbl, is_unlabeled_icon = infer_icon_label(n, nx, ny)
                                     is_icon_state = True
@@ -837,15 +1095,6 @@ def prune_tree_grouped_xml(
                         if is_sw and parent_row_label and merged_lbl in ("开启", "关闭", "开关"):
                             merged_lbl = compact_rich_label([parent_row_label, merged_lbl], max_len=max_label_len)
                         if merged_lbl:
-                            if (
-                                now_search_bar
-                                and not is_icon_state
-                                and not editable
-                                and "搜索" not in merged_lbl
-                                and merged_lbl not in SEARCH_UTILITY_BTNS
-                                and not merged_lbl.startswith(("扫", "拍照"))
-                            ):
-                                merged_lbl = compact_rich_label([f"搜索框({merged_lbl})"], max_len=max_label_len)
                             state = ""
                             if not n.enabled:
                                 state = "disabled"
@@ -859,13 +1108,14 @@ def prune_tree_grouped_xml(
                                 state = "checked" if n.checked else "unchecked"
                             elif n.selected or "已选中" in merged_lbl or "已选定" in merged_lbl:
                                 state = "selected"
-                                merged_lbl = re.sub(r"^(?:已选定[，,\s]*|已选中[，,\s]*)|(?:[,，\s]*已选中)$", "", merged_lbl).strip() or merged_lbl
+                                merged_lbl = SELECTED_STRIP_RE.sub("", merged_lbl).strip() or merged_lbl
                             elif is_icon_state:
                                 state = "icon"
 
+                            merged_lbl = UNSELECTED_STRIP_RE.sub("", merged_lbl).strip() or merged_lbl
+
                             if (
-                                not now_search_bar
-                                and not editable
+                                not editable
                                 and not checkable
                                 and not is_icon_state
                                 and "▼" not in merged_lbl
@@ -898,41 +1148,46 @@ def prune_tree_grouped_xml(
                                     )
                                 )
             elif not n.absorbed and own_lbl and not is_developer_id_label(own_lbl):
-                is_fluff = bool(PROMO_FLUFF_RE.match(own_lbl))
-                is_calendar_cell = bool(re.match(r"^星期[一二三四五六日天]\s+\d{1,2}\s+", own_lbl))
                 is_high_signal = (
                     now_modal
                     or ny <= 16
                     or ny >= 88
-                    or any(k in own_lbl for k in HIGH_SIGNAL_STATIC_KWS)
+                    or (vw * 100 >= screen_w * 30 and vh * 100 >= screen_h * 3)
                 )
-                if not is_fluff and not is_calendar_cell and is_high_signal and own_lbl not in ("人民币", "¥", "￥") and not _is_occluded(cx, cy, occluders):
-                    candidates.append(
-                        GroupedUiElement(
-                            id=0,
-                            label=compact_rich_label([own_lbl], max_len=max_label_len),
-                            state="text",
-                            bounds=n.bounds or vb,
-                            vis_bounds=vb,
-                            center=(cx, cy),
-                            norm_x=nx,
-                            norm_y=ny,
-                            clickable=False,
-                            editable=False,
-                            checkable=False,
-                            checked=False,
-                            enabled=n.enabled,
-                            is_hint=False,
-                            is_unlabeled_icon=False,
-                            in_modal=now_modal,
-                            card_group=next_card_group,
-                            cls=n.cls,
-                            resource_id=n.resource_id,
+                if (
+                    is_high_signal
+                    and own_lbl not in ("¥", "￥", "$", "€", "£")
+                    and not _is_occluded(cx, cy, occluders)
+                ):
+                    static_lbl = compact_rich_label([own_lbl], max_len=max_label_len)
+                    static_lbl = UNSELECTED_STRIP_RE.sub("", static_lbl).strip() or static_lbl
+                    if static_lbl:
+                        candidates.append(
+                            GroupedUiElement(
+                                id=0,
+                                label=static_lbl,
+                                state="text",
+                                bounds=n.bounds or vb,
+                                vis_bounds=vb,
+                                center=(cx, cy),
+                                norm_x=nx,
+                                norm_y=ny,
+                                clickable=False,
+                                editable=False,
+                                checkable=False,
+                                checked=False,
+                                enabled=n.enabled,
+                                is_hint=False,
+                                is_unlabeled_icon=False,
+                                in_modal=now_modal,
+                                card_group=next_card_group,
+                                cls=n.cls,
+                                resource_id=n.resource_id,
+                            )
                         )
-                    )
 
         if len(n.children) >= 2:
-            parent_is_hier = (n.cls == "hierarchy")
+            parent_is_hier = n.cls == "hierarchy"
             child_occs = [_sibling_occluder_box(parent_is_hier, ch) for ch in n.children]
             child_vbs = [clip_to_screen(ch.bounds, screen_w, screen_h) for ch in n.children]
             for idx_c, c in enumerate(n.children):
@@ -950,15 +1205,21 @@ def prune_tree_grouped_xml(
                             extra_occs.append(occ)
                     if extra_occs:
                         child_occluders = list(occluders) + extra_occs
-                walk(c, depth + 1, next_parent_label, next_card_group, now_modal, now_search_bar, child_occluders)
+                walk(c, depth + 1, next_parent_label, next_card_group, now_modal, child_occluders)
         else:
             for c in n.children:
-                walk(c, depth + 1, next_parent_label, next_card_group, now_modal, now_search_bar, occluders)
+                walk(c, depth + 1, next_parent_label, next_card_group, now_modal, occluders)
 
-    walk(root, 0)
+    initial_occluders: Tuple[Tuple[int, int, int, int], ...] = (
+        ((0, ime_top_px, screen_w, screen_h),)
+        if (ime_top_px is not None and ime_top_px > 0 and (screen_h // 4) <= ime_top_px < screen_h)
+        else ()
+    )
+    walk(root, 0, occluders=initial_occluders)
 
+    raw_text = " ".join(raw_text_parts)
     if not candidates:
-        return GroupedPrunedScreen("<empty/>", " ".join(raw_text_parts), {}, False, has_scrollable, False, 0, screen_w, screen_h)
+        return GroupedPrunedScreen("<empty/>", raw_text, {}, has_active_input, has_scrollable, False, 0, screen_w, screen_h)
 
     # Deduplicate overlapping wrappers & redundant static texts
     deduped: List[GroupedUiElement] = []
@@ -1001,154 +1262,144 @@ def prune_tree_grouped_xml(
         if not merged:
             deduped.append(cand)
 
-    unlabeled_icons = [x for x in deduped if x.is_unlabeled_icon]
-    total_unlabeled = len(unlabeled_icons)
+    indexed_unlabeled = [(i, x) for i, x in enumerate(deduped) if x.is_unlabeled_icon]
+    total_unlabeled = len(indexed_unlabeled)
     if total_unlabeled > 4:
         unlabeled_sorted = sorted(
-            unlabeled_icons,
-            key=lambda x: (0 if (x.in_modal or x.norm_y <= 22 or x.norm_y >= 86 or x.norm_x >= 75) else 1, x.norm_y),
+            indexed_unlabeled,
+            key=lambda p: (
+                0 if (p[1].in_modal or p[1].norm_y <= 22 or p[1].norm_y >= 86 or p[1].norm_x >= 75) else 1,
+                p[1].norm_y,
+                p[0],
+            ),
         )
-        keep_ids = {id(x) for x in unlabeled_sorted[:4]}
-        deduped = [x for x in deduped if (not x.is_unlabeled_icon) or (id(x) in keep_ids)]
+        keep_indices = {idx for idx, _ in unlabeled_sorted[:4]}
+        deduped = [x for idx, x in enumerate(deduped) if (not x.is_unlabeled_icon) or (idx in keep_indices)]
 
-    if runtime_slim:
-        deduped, max_items = slim_runtime_items(
-            deduped,
-            default_max=max_items,
-            screen_w=screen_w,
-            screen_h=screen_h,
-        )
-
-    # Sort: modal items first, then reading order (keeping items of the same card_group contiguous!)
-    group_min_pos: Dict[int, Tuple[int, int]] = {}
-    for x in deduped:
-        if x.card_group != 0:
-            pos = (x.norm_y // 3, x.norm_x)
-            if x.card_group not in group_min_pos or pos < group_min_pos[x.card_group]:
-                group_min_pos[x.card_group] = pos
-
-    def sort_key(x: GroupedUiElement):
-        modal_rank = 0 if x.in_modal else 1
-        if x.card_group != 0 and x.card_group in group_min_pos:
-            gy, gx = group_min_pos[x.card_group]
-            return (modal_rank, gy, gx, x.card_group, x.norm_y // 2, x.norm_x)
-        return (modal_rank, x.norm_y // 3, x.norm_x, 0, x.norm_y // 2, x.norm_x)
-
-    deduped.sort(key=sort_key)
-
-    if len(deduped) > max_items:
-        modals = [x for x in deduped if x.in_modal]
-        non_modals = [x for x in deduped if not x.in_modal]
-        top_cap = min(16, max_items // 3)
-        bot_cap = min(10, max_items // 4)
-        top_z = [x for x in non_modals if x.norm_y <= 22][:top_cap]
-        bot_z = [x for x in non_modals if x.norm_y >= 86][-bot_cap:]
-        mid_z = [x for x in non_modals if 22 < x.norm_y < 86]
-        mid_budget = max(min(8, max_items // 2), max_items - len(modals) - len(top_z) - len(bot_z))
-        if len(mid_z) > mid_budget:
-            mid_wide = [x for x in mid_z if is_wide_primary_control(x, screen_w, screen_h)]
-            mid_inter = [x for x in mid_z if x.state != "text" and not is_wide_primary_control(x, screen_w, screen_h)]
-            mid_txt = [x for x in mid_z if x.state == "text"]
-            chosen_ids = {id(x) for x in (mid_wide + mid_inter + mid_txt)[:mid_budget]}
-            mid_keep = [x for x in mid_z if id(x) in chosen_ids]
-        else:
-            mid_keep = mid_z
-        deduped = modals + top_z + mid_keep + bot_z
-        deduped.sort(key=sort_key)
-
-    def _is_excluded(lbl: str) -> bool:
-        if not excluded_NormKeys:
-            return False
-        norm_l = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", lbl)
-        if len(norm_l) < 4:
-            return False
-        for c in excluded_NormKeys:
-            if len(c) < 4:
-                continue
-            plen = min(10, len(c), len(norm_l))
-            if (plen >= 6 and norm_l[:plen] == c[:plen]) or norm_l == c:
-                return True
-        return False
-
-    modal_items = [x for x in deduped if x.in_modal]
-    header_items = [x for x in deduped if not x.in_modal and x.norm_y <= 22]
-    body_items = [x for x in deduped if not x.in_modal and 22 < x.norm_y < 86]
-    footer_items = [x for x in deduped if not x.in_modal and x.norm_y >= 86]
-
-    ordered_emit = modal_items + header_items + body_items + footer_items
-    elem_map: Dict[int, GroupedUiElement] = {}
-    for idx, el in enumerate(ordered_emit, start=1):
-        el.id = idx
-        elem_map[idx] = el
-
-    def _emit_compact_bar(items: List[GroupedUiElement]) -> List[str]:
-        """Joins horizontal bar items on the same y-band with ` | `."""
-        if not items:
-            return []
-        rows: List[List[str]] = []
-        cur_band = None
-        for it in items:
-            band = it.norm_y // 4
-            tok = it.format_token(_is_excluded(it.label))
-            if cur_band is None or band != cur_band or len(" | ".join(rows[-1])) + len(tok) > 86:
-                rows.append([tok])
-                cur_band = band
-            else:
-                rows[-1].append(tok)
-        return ["  " + " | ".join(r) for r in rows]
-
-    def _emit_card_grouped_body(items: List[GroupedUiElement]) -> List[str]:
-        out_lines: List[str] = []
-        i = 0
-        n = len(items)
-        while i < n:
-            cg = items[i].card_group
-            if cg != 0:
-                j = i + 1
-                while j < n and items[j].card_group == cg:
-                    j += 1
-                grp = items[i:j]
-                if len(grp) >= 2:
-                    joined = " | ".join(x.format_token(_is_excluded(x.label)) for x in grp)
-                    out_lines.append(f"  <card>{joined}</card>")
-                    i = j
-                    continue
-            out_lines.append("  " + items[i].format_token(_is_excluded(items[i].label)))
-            i += 1
-        return out_lines
-
-    xml_lines: List[str] = []
-    if modal_items:
-        xml_lines.append("<modal>")
-        xml_lines.extend(_emit_compact_bar(modal_items))
-        xml_lines.append("</modal>")
-    if header_items:
-        xml_lines.append("<header>")
-        xml_lines.extend(_emit_compact_bar(header_items))
-        xml_lines.append("</header>")
-    if body_items:
-        list_open = '<list scrollable="true">' if has_scrollable else "<list>"
-        xml_lines.append(list_open)
-        xml_lines.extend(_emit_card_grouped_body(body_items))
-        xml_lines.append("</list>")
-    if footer_items:
-        xml_lines.append("<footer>")
-        xml_lines.extend(_emit_compact_bar(footer_items))
-        xml_lines.append("</footer>")
-    effective_unlabeled = 0 if runtime_slim else total_unlabeled
-    if effective_unlabeled > 4:
-        xml_lines.append(f"<!-- 另有{effective_unlabeled - 4}个未标名纯图标，若目标不在树中请调visual_click -->")
-
-    return GroupedPrunedScreen(
-        xml_text="\n".join(xml_lines),
-        raw_text=" ".join(raw_text_parts),
-        elements=elem_map,
+    return _render_grouped_xml_v2(
+        items=deduped,
+        raw_text=raw_text,
         has_active_input=has_active_input,
         has_scrollable=has_scrollable,
-        has_modal=bool(modal_items),
-        unlabeled_icon_count=effective_unlabeled,
+        unlabeled_icon_count=total_unlabeled,
         screen_w=screen_w,
         screen_h=screen_h,
+        max_items=max_items,
+        max_label_len=max_label_len,
+        excluded_NormKeys=excluded_NormKeys,
+        runtime_slim=runtime_slim,
+    )
+
+
+def fuse_ocr_into_grouped_xml(
+    real_l1_elements: Sequence[GroupedUiElement],
+    ocr_boxes: Sequence[OcrBox],
+    existing_raw_text: str = "",
+    screen_w: int = 960,
+    screen_h: int = 2142,
+    excluded_NormKeys: Optional[Set[str] | Sequence[str]] = None,
+    scrim_norm_y_range: Optional[Tuple[int, int]] = None,
+    max_items: int = RUNTIME_MAX_ITEMS,
+) -> GroupedPrunedScreen:
+    """
+    Pure-geometric OCR + L1 fusion into Grouped XML vNext (1:1 parity with `PrunerV3.fuseOcrIntoGroupedXml`).
+    Zero Activity regexes, zero business CTA regexes; uses `round()` for norm coords and shared vNext renderer.
+    """
+    safe_w = max(1, screen_w)
+    safe_h = max(1, screen_h)
+    has_scrim_modal = scrim_norm_y_range is not None
+    raw_items: List[GroupedUiElement] = []
+    l1_centers: List[Tuple[int, int]] = []
+    ocr_text_parts: List[str] = []
+
+    for n in real_l1_elements:
+        lbl = truncate_label(clean_str(n.label), 48)
+        if not lbl:
+            continue
+        b = n.bounds
+        cx = (b[0] + b[2]) // 2
+        cy = (b[1] + b[3]) // 2
+        nx = min(99, max(0, round(cx * 100 / safe_w)))
+        ny = min(99, max(0, round(cy * 100 / safe_h)))
+        l1_centers.append((cx, cy))
+        st = "disabled" if not n.enabled else ("text" if not n.clickable else (n.state or ("icon" if lbl == "关闭" else "")))
+        raw_items.append(
+            GroupedUiElement(
+                id=0,
+                label=lbl,
+                state=st,
+                bounds=b,
+                vis_bounds=b,
+                center=(cx, cy),
+                norm_x=nx,
+                norm_y=ny,
+                clickable=n.clickable,
+                editable=n.editable,
+                enabled=n.enabled,
+                is_hint=n.is_hint,
+                is_unlabeled_icon=n.is_unlabeled_icon,
+                in_modal=has_scrim_modal or n.in_modal,
+                card_group=0,
+            )
+        )
+
+    for o in ocr_boxes:
+        raw_lbl = clean_str(o.label)
+        if not raw_lbl:
+            continue
+        ocr_text_parts.append(raw_lbl)
+        b = o.bounds
+        cx = (b[0] + b[2]) // 2
+        cy = (b[1] + b[3]) // 2
+        nx = min(99, max(0, round(cx * 100 / safe_w)))
+        ny = min(99, max(0, round(cy * 100 / safe_h)))
+
+        is_cross = raw_lbl in ("×", "✕", "X", "x", "⊗")
+        at_close_pos = (nx >= 75 and ny <= 36) or (38 <= nx <= 62 and ny >= 56)
+        norm_lbl = "关闭" if (is_cross and at_close_pos) else raw_lbl
+        is_cross_close = is_cross and at_close_pos
+
+        if len(norm_lbl) == 1 and not SINGLE_CHAR_KEEP_RE.match(norm_lbl):
+            continue
+        if has_scrim_modal and not is_cross_close:
+            if ny < scrim_norm_y_range[0] or ny > scrim_norm_y_range[1]:
+                continue
+        if any(abs(lcx - cx) <= 32 and abs(lcy - cy) <= 28 for lcx, lcy in l1_centers):
+            continue
+
+        raw_items.append(
+            GroupedUiElement(
+                id=0,
+                label=truncate_label(norm_lbl, 48),
+                state="icon" if is_cross_close else "",
+                bounds=b,
+                vis_bounds=b,
+                center=(cx, cy),
+                norm_x=nx,
+                norm_y=ny,
+                clickable=True,
+                editable=False,
+                enabled=True,
+                is_hint=False,
+                is_unlabeled_icon=False,
+                in_modal=has_scrim_modal,
+                card_group=0,
+            )
+        )
+
+    merged_raw = " ".join(p for p in (existing_raw_text.strip(), " ".join(ocr_text_parts).strip()) if p)
+    return _render_grouped_xml_v2(
+        items=raw_items,
+        raw_text=merged_raw,
+        has_active_input=any(n.editable for n in real_l1_elements),
+        has_scrollable=True,
+        unlabeled_icon_count=0,
+        screen_w=safe_w,
+        screen_h=safe_h,
+        max_items=max_items,
+        max_label_len=48,
+        excluded_NormKeys=excluded_NormKeys,
+        runtime_slim=True,
     )
 
 
@@ -1158,10 +1409,15 @@ def xml_str_to_raw_tree(xml_text: str) -> Optional[RawXmlNode]:
     except ET.ParseError:
         return None
 
+    seq = 1
+
     def _conv(el: ET.Element, win_idx: int = 0) -> Optional[RawXmlNode]:
+        nonlocal seq
+        my_id = seq
+        seq += 1
         if el.tag == "hierarchy":
             ch_nodes = [c for i, sub in enumerate(el) if (c := _conv(sub, i)) is not None]
-            return RawXmlNode(cls="hierarchy", children=ch_nodes)
+            return RawXmlNode(cls="hierarchy", seq_id=my_id, children=ch_nodes)
         if el.tag != "node":
             return None
         a = el.attrib
@@ -1192,6 +1448,8 @@ def xml_str_to_raw_tree(xml_text: str) -> Optional[RawXmlNode]:
             is_hint=is_hint,
             enabled=a.get("enabled", "true") != "false",
             window_layer=win_idx,
+            seq_id=my_id,
+            forced_modal=a.get("forced-modal") == "true",
             children=[c for sub in el if (c := _conv(sub, win_idx)) is not None],
         )
 
@@ -1204,8 +1462,9 @@ def prune_xml_grouped(
     screen_h: int = 2142,
     max_items: int = 60,
     max_label_len: int = 48,
-    excluded_NormKeys: Optional[Set[str]] = None,
-    runtime_slim: bool = False,
+    excluded_NormKeys: Optional[Set[str] | Sequence[str]] = None,
+    runtime_slim: bool = True,
+    ime_top_px: Optional[int] = 0,
 ) -> GroupedPrunedScreen:
     raw_root = xml_str_to_raw_tree(xml_text)
     if raw_root is None:
@@ -1218,4 +1477,5 @@ def prune_xml_grouped(
         max_label_len=max_label_len,
         excluded_NormKeys=excluded_NormKeys,
         runtime_slim=runtime_slim,
+        ime_top_px=ime_top_px,
     )

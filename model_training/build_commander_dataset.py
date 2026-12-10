@@ -162,7 +162,7 @@ def semantic_click_agrees(act_desc: str, el: GroupedUiElement) -> bool:
         return False
     if any(pk in lbl.lower() for pk in FORBIDDEN_PAY_KWS):
         return False
-    if lbl.startswith("图标@") or el.is_unlabeled_icon:
+    if lbl.startswith("图标@") or lbl.startswith("@") or el.is_unlabeled_icon:
         return False
 
     desc = (act_desc or "").strip()
@@ -339,7 +339,7 @@ def parse_rm_step_to_commander(
         elif kind == "swipe":
             c1 = args.get("coordinate") or []
             c2 = args.get("coordinate2") or []
-            if len(c1) >= 2 and len(c2) >= 2 and '<list scrollable="true">' in pruned.xml_text:
+            if len(c1) >= 2 and len(c2) >= 2 and ("<list scroll>" in pruned.xml_text or '<list scrollable="true">' in pruned.xml_text):
                 dy = float(c2[1]) - float(c1[1])
                 if abs(dy) >= 80:
                     s_dir = "down" if dy < 0 else "up"
@@ -396,7 +396,7 @@ def parse_rm_step_to_commander(
             in_id = find_input_element_id(pruned)
             if t_val and (in_id > 0 or pruned.has_active_input):
                 return format_commander_json("type", id_val=in_id, text=t_val), f"输入「{t_val[:12]}」", has_input_flag
-        elif m_scr and '<list scrollable="true">' in pruned.xml_text:
+        elif m_scr and ("<list scroll>" in pruned.xml_text or '<list scrollable="true">' in pruned.xml_text):
             d_raw = m_scr.group(1).lower()
             if d_raw in ("down", "up"):
                 return (
@@ -454,7 +454,7 @@ def extract_realmobile_sft_and_dpo(
         for idx_s, st in enumerate(steps_data):
             xml_name = str(st.get("xml") or "").strip()
             if xml_name and (ep_dir / xml_name).exists():
-                pr = prune_xml_grouped((ep_dir / xml_name).read_text(encoding="utf-8", errors="ignore"), sw, sh)
+                pr = prune_xml_grouped((ep_dir / xml_name).read_text(encoding="utf-8", errors="ignore"), sw, sh, runtime_slim=True)
                 pruned_cache[idx_s] = pr
                 fp_cache[idx_s] = xml_fingerprint(pr)
 
@@ -865,7 +865,7 @@ def extract_android_control_bilingual_sft_and_dpo(
             pkgs: List[str] = []
             for b in at_blobs[: len(act_blobs) + 1]:
                 rt, sw, sh, pkg = decode_ac_forest_to_grouped_tree(b)
-                pruned_steps.append(prune_tree_grouped_xml(rt, screen_w=sw, screen_h=sh))
+                pruned_steps.append(prune_tree_grouped_xml(rt, screen_w=sw, screen_h=sh, runtime_slim=True))
                 pkgs.append(pkg)
 
             # Also check for empirical self-healing pairs in AndroidControl (`fp[i] == fp[i+1]` then `fp[i+1] != fp[i+2]`)!
@@ -986,7 +986,7 @@ def extract_android_control_bilingual_sft_and_dpo(
                         hist_desc = f"输入「{txt[:12]}」"
                 elif atype == "scroll":
                     s_dir = str(act_obj.get("direction", "down")).lower()
-                    if s_dir in ("down", "up") and '<list scrollable="true">' in pruned.xml_text:
+                    if s_dir in ("down", "up") and ("<list scroll>" in pruned.xml_text or '<list scrollable="true">' in pruned.xml_text):
                         assistant_json = format_commander_json("scroll", direction=s_dir)
                         hist_desc = "向下滑动页面" if s_dir == "down" else "向上滑动页面"
                 elif atype == "navigate_back":

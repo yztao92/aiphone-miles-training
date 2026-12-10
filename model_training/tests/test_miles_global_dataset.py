@@ -1031,6 +1031,262 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
             self.assertAlmostEqual(smoke_pct["multi_turn"], 25.0, delta=3.0)
             self.assertAlmostEqual(smoke_pct["android_t3a"], 45.0, delta=3.0)
 
+    def test_android_control_gxml_extraction_ir_rerender_and_heldout(self) -> None:
+        import audit_commander_dataset as audit_mod
+        import raw_ui_ir as ir
+
+        s0 = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Search settings", editable=True, focused=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="Network & internet", clickable=True),
+                _enc_node(x1=50, y1=400, x2=400, y2=500, text="Connected devices", clickable=True),
+                _enc_node(x1=50, y1=550, x2=400, y2=650, text="Battery", clickable=True),
+            ]
+        )
+        s1 = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Wi-Fi", clickable=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="Airplane mode", clickable=True),
+                _enc_node(x1=50, y1=400, x2=400, y2=500, text="Hotspot", clickable=True),
+                _enc_node(x1=50, y1=550, x2=400, y2=650, text="VPN", clickable=True),
+            ]
+        )
+        s2 = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Wi-Fi Enabled", clickable=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="OfficeNet Connected", clickable=True),
+                _enc_node(x1=50, y1=400, x2=400, y2=500, text="Add network", clickable=True),
+                _enc_node(x1=50, y1=550, x2=400, y2=650, text="Saved networks", clickable=True),
+            ]
+        )
+        fmap = {
+            "goal": _enc_bytes_list_feature([b"Turn on Wi-Fi in Settings"]),
+            "actions": _enc_bytes_list_feature(
+                [
+                    json.dumps({"action_type": "click", "x": 150, "y": 300}).encode("utf-8"),
+                    json.dumps({"action_type": "click", "x": 150, "y": 150}).encode("utf-8"),
+                ]
+            ),
+            "accessibility_trees": _enc_bytes_list_feature([s0, s1, s2]),
+            "step_instructions": _enc_bytes_list_feature([b"Open Network & internet", b"Toggle Wi-Fi on"]),
+        }
+
+        # Heldout package must be rejected cleanly
+        snaps_ho, items_ho = bmg.extract_android_control_gxml_episode(
+            fmap,
+            episode_key="ac_gxml_ho",
+            rng=random.Random(1),
+            heldout_pkgs={"com.android.settings"},
+        )
+        self.assertEqual(snaps_ho, [])
+        self.assertEqual(items_ho, [])
+
+        snaps, items = bmg.extract_android_control_gxml_episode(
+            fmap,
+            episode_key="ac_gxml_0",
+            rng=random.Random(1),
+            terminal_keep_prob=1.0,
+            infeasible_prob=1.0,
+        )
+        self.assertEqual(len(snaps), len(items))
+        subtypes = {it["subtype"] for it in items}
+        self.assertIn("gxml_click_id", subtypes)
+        self.assertIn("gxml_complete", subtypes)
+        self.assertIn("gxml_infeasible", subtypes)
+        for it in items:
+            self.assertEqual(it["bucket"], "android_gxml")
+            sft_msgs = it["sft"]["messages"]
+            self.assertEqual([m["role"] for m in sft_msgs], ["system", "user", "assistant"])
+            meta = it["rl"][0]["metadata"]
+            self.assertEqual(meta["task_type"], "android_gxml")
+            self.assertEqual(meta["schema_version"], "gxml_v2")
+            self.assertEqual(meta["pruner_hash"], ir.compute_pruner_hash())
+            self.assertEqual(meta["prompt_hash"], ir.get_prompt_hash())
+            self.assertIsNone(meta["tools"])
+            if it["subtype"] == "gxml_click_id":
+                self.assertTrue(meta["must_not_complete"])
+            elif it["subtype"] == "gxml_complete":
+                self.assertFalse(meta["must_not_complete"])
+                self.assertEqual(it["rl"][0]["label"], {"action": "terminate", "status": "done"})
+            elif it["subtype"] == "gxml_infeasible":
+                self.assertTrue(meta["must_not_complete"])
+                self.assertEqual(it["rl"][0]["label"], {"action": "terminate", "status": "fail"})
+
+        # Persist IR shard & re-render offline with zero GCS download -> exact byte parity!
+        with tempfile.TemporaryDirectory() as td:
+            ir_path = Path(td) / "ac_ir_00.jsonl.gz"
+            gxml_path = Path(td) / "ac_gxml_00.jsonl"
+            ir.write_snapshots_gz(ir_path, snaps)
+            rerendered = bmg.render_gxml_items_from_ir_shard(ir_path)
+            self.assertEqual(len(rerendered), len(items))
+            for orig, rr_it in zip(items, rerendered):
+                self.assertEqual(orig["sft"]["messages"], rr_it["sft"]["messages"])
+                self.assertEqual(orig["rl"][0]["label"], rr_it["rl"][0]["label"])
+            # Cache validation checks schema_version + pruner_hash + prompt_hash
+            bmg._atomic_write_jsonl(gxml_path, rerendered)
+            self.assertTrue(
+                bmg._rendered_gxml_shard_matches_pruner(
+                    gxml_path, "gxml_v2", ir.compute_pruner_hash(), ir.get_prompt_hash()
+                )
+            )
+            self.assertFalse(
+                bmg._rendered_gxml_shard_matches_pruner(
+                    gxml_path, "gxml_v2", ir.compute_pruner_hash(), "stale_prompt"
+                )
+            )
+
+        # Verify `miles_reward` android_gxml scoring branches
+        gxml_meta = {
+            "task_type": "android_gxml",
+            "valid_ids": [1, 2, 3],
+            "excluded_ids": [],
+            "disabled_ids": [],
+            "id_labels": {"1": "Wi-Fi", "2": "Wi-Fi Settings", "3": "Battery"},
+            "must_not_complete": True,
+            "acceptable_alt_ids": [2],
+        }
+        gxml_lbl = {"action": "click_id", "id": 1, "label": "Wi-Fi"}
+        self.assertEqual(mr.score_miles_sample('{"action":"click_id","id":1,"label":"Wi-Fi"}', gxml_lbl, gxml_meta)["score"], 1.0)
+        self.assertEqual(mr.score_miles_sample('{"action":"click_id","id":2,"label":"Wi-Fi Settings"}', gxml_lbl, gxml_meta)["score"], 1.0)
+        self.assertEqual(mr.score_miles_sample('{"action":"terminate","status":"done"}', gxml_lbl, gxml_meta)["score"], -1.0)
+        inf_lbl = {"action": "terminate", "status": "fail"}
+        self.assertEqual(mr.score_miles_sample('{"action":"terminate","status":"fail"}', inf_lbl, gxml_meta)["score"], 1.0)
+        self.assertEqual(mr.score_miles_sample('{"action":"terminate","status":"infeasible"}', inf_lbl, gxml_meta)["score"], 1.0)
+        self.assertEqual(mr.score_miles_sample('{"action":"terminate","status":"done"}', inf_lbl, gxml_meta)["score"], -1.0)
+        self.assertEqual(mr.score_miles_sample('{"action":"terminate"}', inf_lbl, gxml_meta)["score"], -1.0)
+        done_meta = dict(gxml_meta, must_not_complete=False)
+        done_lbl = {"action": "terminate", "status": "done"}
+        self.assertEqual(mr.score_miles_sample('{"action":"terminate","status":"done"}', done_lbl, done_meta)["score"], 1.0)
+        self.assertEqual(mr.score_miles_sample('{"action":"terminate"}', done_lbl, done_meta)["score"], 1.0)
+
+        # Verify full `miles_global_v3` assembly + `audit_miles_v3_dir` quality gate
+        v3_items: List[Dict[str, Any]] = []
+        for i in range(120):
+            sub = "when2call_call" if i < 70 else ("when2call_abstain" if i < 95 else "when2call_clarify")
+            beh = "call" if i < 70 else ("abstain" if i < 95 else "clarify")
+            tcs = [{"name": "fn_a", "arguments": {"x": i}}] if beh == "call" else []
+            msg_u = {"role": "user", "content": f"Tool query v3 {i}"}
+            msg_a = {"role": "assistant", "content": "Please clarify?" if beh == "clarify" else "Sorry cannot."}
+            v3_items.append(
+                {
+                    "bucket": "tool_call",
+                    "source": "when2call",
+                    "subtype": sub,
+                    "group_key": f"v3_b1_{i}",
+                    "dedup_key": f"v3_dk_b1_{i}",
+                    "sft": {"messages": [msg_u, msg_a], "metadata": {"bucket": "tool_call", "source": "when2call", "subtype": sub, "group_key": f"v3_b1_{i}", "tools": []}},
+                    "rl": [{"prompt": [msg_u], "label": {"expected_behavior": beh, "tool_calls": tcs}, "metadata": {"task_type": "tool_call", "bucket": "tool_call", "source": "when2call", "subtype": sub, "group_key": f"v3_b1_{i}", "tools": []}}],
+                    "dpo": [
+                        {
+                            "prompt": [msg_u],
+                            "chosen": [msg_a],
+                            "rejected": [{"role": "assistant", "content": f"Wrong v3 {i}"}],
+                            "metadata": {"task_type": "tool_call", "bucket": "tool_call", "source": "when2call", "subtype": f"when2call_dpo_{beh}_vs_direct", "group_key": f"v3_b1_{i}", "tools": []},
+                        }
+                    ],
+                }
+            )
+        for i in range(80):
+            msg_u = {"role": "user", "content": f"Multi turn v3 {i}"}
+            msg_a = {"role": "assistant", "content": "Done."}
+            v3_items.append(
+                {
+                    "bucket": "multi_turn",
+                    "source": "toucan",
+                    "subtype": "toucan_mt",
+                    "group_key": f"v3_b2_{i}",
+                    "dedup_key": f"v3_dk_b2_{i}",
+                    "sft": {"messages": [msg_u, msg_a], "metadata": {"bucket": "multi_turn", "source": "toucan", "subtype": "toucan_mt", "group_key": f"v3_b2_{i}", "tools": []}},
+                    "rl": [{"prompt": [msg_u], "label": {"expected_behavior": "call", "tool_calls": [{"name": "fn_b", "arguments": {"i": i}}]}, "metadata": {"task_type": "tool_call", "bucket": "multi_turn", "source": "toucan", "subtype": "toucan_mt", "group_key": f"v3_b2_{i}", "tools": []}}],
+                }
+            )
+        for i in range(200):
+            is_inf = i >= 180
+            sub = "gxml_infeasible" if is_inf else "gxml_click_id"
+            u_txt = (
+                f"【目标】Turn on feature {i}\n【历史】无（第1步）\n【页面XML】act=SettingsActivity, nodes=3\n"
+                f"<header>\n[1]Back|[2]Wi-Fi\n<list scroll>\n<c>[3]Option {i}</c>"
+            )
+            asst_txt = '{"action":"terminate","status":"fail"}' if is_inf else '{"action":"click_id","id":2,"label":"Wi-Fi"}'
+            lbl_d = json.loads(asst_txt)
+            meta_g = {
+                **mr.extract_xml_metadata(u_txt),
+                "tools": None,
+                "task_type": "android_gxml",
+                "bucket": "android_gxml",
+                "source": "android_control_gxml",
+                "subtype": sub,
+                "group_key": f"v3_b3_{i}",
+                "must_not_complete": True,
+                "schema_version": "gxml_v2",
+                "pruner_hash": ir.compute_pruner_hash(),
+                "prompt_hash": ir.get_prompt_hash(),
+                "est_tokens": ir.est_tok(u_txt),
+                "prompt_chars": len(u_txt),
+            }
+            if not is_inf:
+                meta_g["acceptable_alt_ids"] = [3] if i % 2 == 0 else []
+            v3_items.append(
+                {
+                    "bucket": "android_gxml",
+                    "source": "android_control_gxml",
+                    "subtype": sub,
+                    "group_key": f"v3_b3_{i}",
+                    "dedup_key": f"v3_dk_b3_{i}",
+                    "sft": {
+                        "messages": [
+                            {"role": "system", "content": bmg.COMMANDER_XML_SYSTEM_PROMPT},
+                            {"role": "user", "content": u_txt},
+                            {"role": "assistant", "content": asst_txt},
+                        ],
+                        "metadata": dict(meta_g),
+                    },
+                    "rl": [
+                        {
+                            "prompt": [
+                                {"role": "system", "content": bmg.COMMANDER_XML_SYSTEM_PROMPT},
+                                {"role": "user", "content": u_txt},
+                            ],
+                            "label": lbl_d,
+                            "metadata": dict(meta_g),
+                        }
+                    ],
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            audit = bmg.assemble_miles_global_datasets(
+                v3_items,
+                out_dir,
+                val_ratio=0.10,
+                seed=42,
+                gui_format="grouped_xml",
+                dataset_version="miles_global_v3",
+            )
+            self.assertEqual(audit["dataset_version"], "miles_global_v3")
+            self.assertEqual(audit["gui_format"], "grouped_xml")
+            self.assertEqual(audit["schema_version"], "gxml_v2")
+            self.assertTrue(audit["audit_gates"]["all_zero"])
+            self.assertLessEqual(audit["health_metrics"]["gxml_infeasible_pct"], 2.5)
+            self.assertGreater(audit["health_metrics"]["gxml_infeasible_unique_goals"], 0)
+            pcts = audit["sft_train_bucket_pct"]
+            self.assertAlmostEqual(pcts["tool_call"], 30.0, delta=3.0)
+            self.assertAlmostEqual(pcts["multi_turn"], 25.0, delta=3.0)
+            self.assertAlmostEqual(pcts["android_gxml"], 45.0, delta=3.0)
+            manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["dataset_version"], "miles_global_v3")
+            self.assertEqual(manifest["schema_version"], "gxml_v2")
+            self.assertEqual(manifest["pruner_hash"], ir.compute_pruner_hash())
+            self.assertEqual(manifest["prompt_hash"], ir.get_prompt_hash())
+            # Verify `audit_commander_dataset.audit_miles_v3_dir` passes cleanly with 0 issues
+            audit_rep = audit_mod.audit_miles_v3_dir(out_dir, expected_schema="gxml_v2")
+            self.assertTrue(audit_rep["passed"], f"audit_miles_v3_dir issues: {audit_rep.get('issue_samples')}")
+            self.assertEqual(audit_rep["issues"], {})
+            self.assertEqual(audit_rep["prompt_hashes"], [ir.get_prompt_hash()])
+            self.assertGreater(audit_rep["gxml_sft_audited"], 0)
+            self.assertGreater(audit_rep["gxml_rl_audited"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
