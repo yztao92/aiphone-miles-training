@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import hashlib
 import json
 import random
 import re
@@ -27,6 +28,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
+
+from pruner_grouped_xml import GroupedPrunedScreen, GroupedUiElement  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +208,117 @@ VALID_T3A_ACTION_TYPES = frozenset({
     "answer",
     "status",
 })
+
+
+def get_t3a_prompt_hash() -> str:
+    """Short deterministic SHA-256 hash of official T3A `ACTION_SELECTION_PROMPT_TEMPLATE`."""
+    return hashlib.sha256(ACTION_SELECTION_PROMPT_TEMPLATE.encode("utf-8")).hexdigest()[:12]
+
+
+# ---------------------------------------------------------------------------
+# Canonical 0-Based `gxml_v2` Adapter for Official T3A Shell
+# ---------------------------------------------------------------------------
+
+_GXML_1BASED_NODE_BOUNDARY_RE = re.compile(r"(^<c>|^|\|)\[(\d+)(:[a-z_]+)?\]", re.MULTILINE)
+_GXML_TOKEN_SPLIT_RE = re.compile(r"\|(?=\s*\[\d+(?::[a-z_]+)?\])")
+_GXML_TOKEN_HEAD_RE = re.compile(r"^\[(\d+)(?::([a-z_]+))?\](.*)$")
+
+
+def format_gxml_v2_for_t3a(pruned: GroupedPrunedScreen) -> Tuple[str, List[GroupedUiElement]]:
+    """
+    Converts a 1-based `gxml_v2` `GroupedPrunedScreen` (`[1]..[N]`) into a strictly 0-based
+    `gxml_v2` UI block (`[0]..[N-1]`) for use inside the official T3A prompt shell.
+
+    Guarantees:
+      - Rewrites `[1]..[N]` -> `[0]..[N-1]` ONLY at valid node-token boundaries (`^`, `^<c>`, `|`),
+        preserving `<modal>`, `<header>`, `<list>`, `<list scroll>`, `<footer>`, `<c>...</c>`,
+        `<empty/>`, and any bracketed numbers inside labels (e.g. `[2026]`) 100% intact.
+      - Verifies `sorted(pruned.elements.keys()) == list(range(1, N + 1))` and that every node
+        `1..N` is rewritten exactly once in order, returning non-mutating copies `elements_0based`
+        with `elements_0based[idx].id == idx` guaranteed 1:1 with `[idx]` in `gxml_0based_text`.
+    """
+    elem_map = pruned.elements or {}
+    sorted_keys = sorted(elem_map.keys())
+    n_elems = len(sorted_keys)
+    expected_keys = list(range(1, n_elems + 1))
+    if sorted_keys != expected_keys:
+        raise ValueError(
+            f"format_gxml_v2_for_t3a expects contiguous 1-based element keys 1..{n_elems}, got {sorted_keys}"
+        )
+
+    xml_in = pruned.xml_text if pruned.xml_text is not None else ""
+    if n_elems == 0:
+        return (xml_in if xml_in else "<empty/>"), []
+
+    elements_0based: List[GroupedUiElement] = [
+        dataclasses.replace(elem_map[k], id=k - 1) if dataclasses.is_dataclass(elem_map[k]) else elem_map[k]
+        for k in sorted_keys
+    ]
+
+    seen_ids: List[int] = []
+
+    def _replace_boundary_id(m: re.Match[str]) -> str:
+        prefix = m.group(1)
+        orig_id = int(m.group(2))
+        state_suffix = m.group(3) or ""
+        if not (1 <= orig_id <= n_elems):
+            raise ValueError(
+                f"format_gxml_v2_for_t3a encountered out-of-range node id [{orig_id}] for N={n_elems}"
+            )
+        seen_ids.append(orig_id)
+        return f"{prefix}[{orig_id - 1}{state_suffix}]"
+
+    gxml_0based_text = _GXML_1BASED_NODE_BOUNDARY_RE.sub(_replace_boundary_id, xml_in)
+    if seen_ids != expected_keys:
+        raise ValueError(
+            f"format_gxml_v2_for_t3a token sequence mismatch: expected {expected_keys}, got {seen_ids}"
+        )
+    return gxml_0based_text, elements_0based
+
+
+def extract_gxml_v2_valid_indices(ui_text: str) -> Tuple[List[int], Dict[str, str]]:
+    """
+    Safely parses 0-based (or general) `gxml_v2` `[idx]` / `[idx:state]label` node tokens
+    from a `gxml_v2` UI block (or full official T3A prompt wrapping one).
+
+    Pipe- and `</c>`-anchored line parser:
+      - Preserves bracketed numbers (e.g. `[2026]`) and `<` characters inside labels.
+      - Ignores zone headers (`<modal>`, `<header>`, `<list>`, `<list scroll>`, `<footer>`,
+        `<empty/>`), HTML comments, and non-gxml lines (such as legacy `UI element 0: ...`).
+      - Returns `(indices_in_order, index_labels)` where `index_labels[str(idx)] = label`.
+    """
+    s = ui_text or ""
+    if _UI_DESC_START_MARKER in s and _UI_DESC_END_MARKER in s:
+        start = s.find(_UI_DESC_START_MARKER) + len(_UI_DESC_START_MARKER)
+        end = s.find(_UI_DESC_END_MARKER, start)
+        if end >= start:
+            s = s[start:end]
+
+    indices: List[int] = []
+    index_labels: Dict[str, str] = {}
+    for raw_line in s.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("<!--"):
+            continue
+        if line in ("<modal>", "<header>", "<list>", "<list scroll>", "<footer>", "<empty/>"):
+            continue
+        if line.startswith("<c>"):
+            line = line[3:]
+            if line.endswith("</c>"):
+                line = line[:-4]
+            line = line.strip()
+        if not _GXML_TOKEN_HEAD_RE.match(line):
+            continue
+        for raw_tok in _GXML_TOKEN_SPLIT_RE.split(line):
+            tok = raw_tok.strip()
+            m = _GXML_TOKEN_HEAD_RE.match(tok)
+            if not m:
+                continue
+            idx = int(m.group(1))
+            label = m.group(3).strip()
+            indices.append(idx)
+            index_labels[str(idx)] = label
+    return indices, index_labels
 
 
 # ---------------------------------------------------------------------------
@@ -1025,7 +1139,7 @@ _UI_DESC_END_MARKER = "\nHere are some useful guidelines you need to follow:\n"
 
 
 def extract_ui_elements_description_from_t3a_prompt(prompt: str) -> str:
-    """Extracts the embedded `ui_elements_description` block from an official T3A action prompt."""
+    """Extracts the embedded `ui_elements_description` block (T3A list or `gxml_v2`) from an official T3A action prompt."""
     s = prompt or ""
     start = s.find(_UI_DESC_START_MARKER)
     if start < 0:
@@ -1035,9 +1149,12 @@ def extract_ui_elements_description_from_t3a_prompt(prompt: str) -> str:
     if end < 0:
         return ""
     ui_desc = body[:end]
-    if "UI element " not in ui_desc:
-        return ""
-    return ui_desc if ui_desc.endswith("\n") else (ui_desc + "\n")
+    if "UI element " in ui_desc:
+        return ui_desc if ui_desc.endswith("\n") else (ui_desc + "\n")
+    gxml_indices, _ = extract_gxml_v2_valid_indices(ui_desc)
+    if gxml_indices or ui_desc.strip() == "<empty/>":
+        return ui_desc
+    return ""
 
 
 def synthesize_t3a_infeasible_from_ui_desc(
@@ -1047,12 +1164,17 @@ def synthesize_t3a_infeasible_from_ui_desc(
 ) -> Optional[Tuple[str, str, Dict[str, Any], str]]:
     """
     Synthesizes a grounded multi-step `infeasible` T3A example directly from an already-formatted
-    `ui_elements_description` string (enables zero-re-download refresh of cached AndroidControl shards).
+    `ui_elements_description` string (supports both legacy `UI element ` lists and 0-based `gxml_v2`
+    UI blocks; enables zero-re-download refresh of cached AndroidControl shards).
     Variants (strictly multi-step grounded — never single-step `wait` -> `infeasible`):
       0: Target app not installed (2 failed `open_app` attempts already in history).
       1: Target item/setting absent after multi-step scrolling through the current screen.
     """
-    if not ui_desc or ui_desc.count("UI element ") < 4:
+    if not ui_desc:
+        return None
+    t3a_count = ui_desc.count("UI element ")
+    gxml_count = len(extract_gxml_v2_valid_indices(ui_desc)[0]) if t3a_count == 0 else 0
+    if max(t3a_count, gxml_count) < 4:
         return None
 
     mode = variant % 2

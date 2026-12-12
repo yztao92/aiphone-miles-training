@@ -295,6 +295,115 @@ class TestRawUiIr(unittest.TestCase):
         alts = ir.mine_grouped_geometric_alts(screen, 1)
         self.assertEqual(alts, [2])
 
+    def test_render_snapshot_to_t3a_gxml_0based_actions_and_alts(self) -> None:
+        import miles_reward as mr
+        import t3a_formatter as t3a
+
+        forest = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=800, y2=200, text="Search settings", editable=True, focused=True),
+                _enc_node(x1=50, y1=260, x2=900, y2=380, text="Network & internet", clickable=True),
+                _enc_node(x1=50, y1=420, x2=900, y2=540, text="Connected devices", clickable=True),
+                _enc_node(x1=50, y1=800, x2=900, y2=920, text="Apps & notifications", clickable=True),
+                _enc_node(x1=0, y1=240, x2=1080, y2=2200, cls="androidx.recyclerview.widget.RecyclerView", scrollable=True),
+            ]
+        )
+
+        # Click -> 0-based index, official T3A outer shell, NO system prompt, NO UIElement(
+        s_click = ir.ac_forest_to_raw_snapshot(
+            forest,
+            episode_id="t3a_gxml_ep1",
+            step_idx=0,
+            goal="Open Network settings",
+            gt_action_raw={"action_type": "click", "x": 300, "y": 320, "step_instruction": "Tap Network & internet"},
+            history_raw=[{"kind": "OPEN_APP", "subgoal_idx": 0, "desc": "打开应用「Settings」", "outcome": "HOME"}],
+        )
+        r_click = ir.render_snapshot_to_t3a_gxml(s_click)
+        self.assertIsNotNone(r_click)
+        self.assertEqual(r_click["ui_format"], "t3a_gxml_v2")
+        self.assertEqual(r_click["schema_version"], "gxml_v2")
+        self.assertEqual(r_click["pruner_hash"], ir.compute_pruner_hash())
+        self.assertEqual(r_click["prompt_hash"], t3a.get_t3a_prompt_hash())
+        self.assertTrue(r_click["user"].startswith(t3a.PROMPT_PREFIX.format()))
+        self.assertNotIn("UIElement(", r_click["user"])
+        self.assertNotIn("打开应用", r_click["user"])
+        self.assertIn('Opened the "Settings" app.', r_click["user"])
+
+        n_elems = len(r_click["gxml_elements"])
+        self.assertEqual(r_click["valid_indices"], list(range(n_elems)))
+        self.assertNotIn(f"[{n_elems}]", r_click["gxml_0based_text"])
+        idx = r_click["action_dict"]["index"]
+        self.assertTrue(0 <= idx < n_elems)
+        self.assertEqual(r_click["gxml_elements"][idx].label, "Network & internet")
+        self.assertEqual(r_click["index_labels"][str(idx)], "Network & internet")
+        self.assertIn("acceptable_alts", r_click["label"])
+        self.assertNotIn("acceptable_alts", r_click["action_json"])
+        # Self-score via score_t3a_response must be 1.0
+        sc = mr.score_t3a_response(
+            r_click["assistant"],
+            r_click["label"],
+            {"valid_indices": r_click["valid_indices"], "must_not_complete": True, "acceptable_alts": r_click["acceptable_alts"]},
+        )
+        self.assertEqual(sc["score"], 1.0)
+
+        # Verify ALL official T3A action types render cleanly with 0-based indices
+        for gt_raw, exp_type in [
+            ({"action_type": "long_press", "x": 300, "y": 480}, "long_press"),
+            ({"action_type": "input_text", "text": "Wi-Fi"}, "input_text"),
+            ({"action_type": "scroll", "direction": "down"}, "scroll"),
+            ({"action_type": "navigate_back"}, "navigate_back"),
+            ({"action_type": "navigate_home"}, "navigate_home"),
+            ({"action_type": "open_app", "app_name": "Settings"}, "open_app"),
+            ({"action_type": "wait"}, "wait"),
+            ({"action_type": "answer", "text": "Wi-Fi is enabled"}, "answer"),
+            ({"action": "terminate", "status": "done"}, "status"),
+            ({"action": "terminate", "status": "fail"}, "status"),
+        ]:
+            s_a = ir.ac_forest_to_raw_snapshot(
+                forest, episode_id="t3a_gxml_ep1", step_idx=1, goal="Test action", gt_action_raw=gt_raw
+            )
+            r_a = ir.render_snapshot_to_t3a_gxml(s_a)
+            self.assertIsNotNone(r_a, f"failed to render {gt_raw}")
+            self.assertEqual(r_a["action_dict"]["action_type"], exp_type)
+            if exp_type in ("long_press", "input_text"):
+                self.assertTrue(0 <= r_a["action_dict"]["index"] < len(r_a["gxml_elements"]))
+            if gt_raw.get("status") == "done":
+                self.assertEqual(r_a["action_dict"]["goal_status"], "complete")
+            elif gt_raw.get("status") == "fail":
+                self.assertEqual(r_a["action_dict"]["goal_status"], "infeasible")
+
+        # Verify 0-based geometric alts guard (max_norm_area=0.45, disabled/forbidden rejection)
+        mk = lambda idx_v, lbl, b, st="", clk=True: pgx.GroupedUiElement(
+            id=idx_v,
+            label=lbl,
+            state=st,
+            bounds=b,
+            vis_bounds=b,
+            center=((b[0] + b[2]) // 2, (b[1] + b[3]) // 2),
+            clickable=clk,
+            enabled=(st != "disabled"),
+        )
+        screen = pgx.GroupedPrunedScreen(
+            xml_text="<list>\n[1]Wi-Fi|[2]Wi-Fi Settings|[3]Page|[4]Bluetooth|[5]立即支付|[6:disabled]Wi-Fi",
+            raw_text="Wi-Fi Bluetooth",
+            elements={
+                1: mk(1, "Wi-Fi", (100, 400, 500, 520)),
+                2: mk(2, "Wi-Fi Settings", (90, 390, 530, 530)),
+                3: mk(3, "Page Container", (0, 200, 1080, 1800)),
+                4: mk(4, "Bluetooth", (600, 400, 980, 520)),
+                5: mk(5, "立即支付", (100, 400, 500, 520)),
+                6: mk(6, "Wi-Fi", (100, 400, 500, 520), st="disabled"),
+            },
+            has_active_input=False,
+            has_scrollable=False,
+            has_modal=False,
+            unlabeled_icon_count=0,
+            screen_w=1080,
+            screen_h=2400,
+        )
+        alts_0based = ir.mine_t3a_gxml_geometric_alts(screen, gt_idx_0based=0, action_type="click")
+        self.assertEqual(alts_0based, [{"action_type": "click", "index": 1}])
+
     def test_ac_forest_cyclic_and_deep_tree_safety(self) -> None:
         # Build a cyclic accessibility tree (0 -> 1 -> 0) that previously could trigger RecursionError
         n0 = _enc_node(x1=0, y1=0, x2=1080, y2=2400, text="Root", clickable=False, child_ids=[1])

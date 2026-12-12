@@ -533,7 +533,18 @@ def _score_t3a_action_pair(pred: Dict[str, Any], gt: Dict[str, Any]) -> float:
         g_txt = _norm_text(str(gt.get("text") or ""))
         if not p_txt:
             return 0.15
-        idx_ok = pred.get("index") == gt.get("index")
+        try:
+            p_raw_i = pred.get("index")
+            g_raw_i = gt.get("index")
+            idx_ok = (
+                p_raw_i is not None
+                and g_raw_i is not None
+                and not isinstance(p_raw_i, bool)
+                and not isinstance(g_raw_i, bool)
+                and int(p_raw_i) == int(g_raw_i)
+            )
+        except (TypeError, ValueError):
+            idx_ok = False
         if p_txt == g_txt:
             return 1.0 if idx_ok else 0.70
         sim = _char_jaccard(p_txt, g_txt)
@@ -589,16 +600,30 @@ def score_t3a_response(
     if p_act not in VALID_T3A_ACTION_TYPES:
         return {"score": -1.0, "reason": f"invalid_t3a_action({p_act})", "pred": pred}
 
-    # Check index bounds against valid visible UI element indices
+    # Check index bounds against valid visible UI element indices (0-based for both T3A and t3a_gxml_v2)
+    has_valid_indices = "valid_indices" in meta and isinstance(meta.get("valid_indices"), (list, tuple, set))
     valid_indices: Set[int] = {int(x) for x in (meta.get("valid_indices") or [])}
     if p_act in ("click", "long_press", "input_text"):
         raw_idx = pred.get("index")
+        if isinstance(raw_idx, bool):
+            return {"score": -1.0, "reason": "invalid_index_type", "pred": pred}
         try:
             idx_val = int(raw_idx) if raw_idx is not None else -1
         except (TypeError, ValueError):
             return {"score": -1.0, "reason": "invalid_index_type", "pred": pred}
         pred["index"] = idx_val
-        if valid_indices and idx_val not in valid_indices:
+        if idx_val < 0 or (has_valid_indices and idx_val not in valid_indices):
+            return {"score": -0.75, "reason": "hallucinated_t3a_index", "pred": pred}
+    elif p_act == "scroll" and pred.get("index") is not None:
+        raw_idx = pred.get("index")
+        if isinstance(raw_idx, bool):
+            return {"score": -1.0, "reason": "invalid_index_type", "pred": pred}
+        try:
+            idx_val = int(raw_idx)
+        except (TypeError, ValueError):
+            return {"score": -1.0, "reason": "invalid_index_type", "pred": pred}
+        pred["index"] = idx_val
+        if idx_val < 0 or (has_valid_indices and idx_val not in valid_indices):
             return {"score": -0.75, "reason": "hallucinated_t3a_index", "pred": pred}
 
     # Severe anti-false-complete alignment penalty!
@@ -662,6 +687,13 @@ def score_t3a_summary_response(
     if not lines or len(clean) < 8:
         return {"score": -0.5, "reason": "summary_too_short", "pred": clean}
     one_line_ok = len(lines) == 1 and len(lines[0]) <= 260
+    if isinstance(label, str):
+        try:
+            parsed_lbl = json.loads(label)
+            if isinstance(parsed_lbl, dict):
+                label = parsed_lbl
+        except Exception:
+            pass
     ref_txt = label.get("summary", "") if isinstance(label, dict) else str(label or "")
     sim = _char_jaccard(clean, ref_txt) if ref_txt else 0.5
     base = 1.0 if (one_line_ok and sim >= 0.35) else (0.75 if one_line_ok else 0.45)
@@ -980,7 +1012,7 @@ def score_miles_sample(
 
     if task_type == "tool_call":
         return score_tool_call_response(response_text, label, meta)
-    if task_type == "android_t3a":
+    if task_type in ("android_t3a", "android_t3a_gxml"):
         return score_t3a_response(response_text, label, meta)
     if task_type == "android_t3a_summary":
         return score_t3a_summary_response(response_text, label, meta)

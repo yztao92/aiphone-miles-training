@@ -31,6 +31,7 @@ if str(HERE) not in sys.path:
 import commander_protocol as cp  # noqa: E402
 import protocol_v2 as pv2  # noqa: E402
 import pruner_grouped_xml as pgx  # noqa: E402
+import t3a_formatter as t3a  # noqa: E402
 from pruner_grouped_xml import (  # noqa: E402
     GroupedPrunedScreen,
     GroupedUiElement,
@@ -1176,5 +1177,424 @@ def render_snapshot_to_v1compat(
         "pruner_hash": compute_pruner_hash(),
         "prompt_hash": get_prompt_hash(is_purchase=is_purchase),
         "est_tokens": est_tok(pruned.xml_text),
+        "prompt_chars": len(user_prompt),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Controlled Single-Variable T3A Shell + 0-Based `gxml_v2` UI Renderer (`t3a_gxml_v2`)
+# ---------------------------------------------------------------------------
+
+T3A_GXML_UI_FORMAT = "t3a_gxml_v2"
+
+_LEGACY_ZH_HIST_PATTERNS: Tuple[Tuple[re.Pattern[str], Any], ...] = (
+    (re.compile(r"^打开应用「(.*)」$"), lambda m: f'Opened the "{m.group(1)}" app.'),
+    (re.compile(r"^点击「(.*)」$"), lambda m: f'Tapped "{m.group(1)}".'),
+    (re.compile(r"^长按「(.*)」$"), lambda m: f'Long-pressed "{m.group(1)}".'),
+    (re.compile(r"^输入「(.*)」$"), lambda m: f'Typed "{m.group(1)}".'),
+    (re.compile(r"^视觉点击「(.*)」$"), lambda m: f'Tapped "{m.group(1)}".'),
+    (re.compile(r"^记录「(.*)」$"), lambda m: f'Noted "{m.group(1)}".'),
+    (re.compile(r"^回答「(.*)」$"), lambda m: f'Answered "{m.group(1)}".'),
+)
+_LEGACY_ZH_HIST_EXACT: Dict[str, str] = {
+    "向下滑动页面": "Scrolled down to view more content.",
+    "向上滑动页面": "Scrolled up to view previous content.",
+    "向左滑动页面": "Scrolled left.",
+    "向右滑动页面": "Scrolled right.",
+    "返回上一页": "Navigated back to the previous screen.",
+    "返回桌面": "Navigated back to the home screen.",
+    "等待": "Waited for the screen to update.",
+    "操作页面": "Interacted with the screen.",
+}
+
+
+def _clean_t3a_step_instruction(raw_instr: str) -> str:
+    s = re.sub(r"\s+", " ", (raw_instr or "").strip())
+    if len(s) < 6 or len(s) > 220:
+        return ""
+    if _PRIVATE_USE_RE.search(s):
+        return ""
+    return s[0].upper() + s[1:]
+
+
+def build_t3a_reason_and_summary(
+    action_dict: Dict[str, Any],
+    goal: str,
+    step_instr: str = "",
+    target_label: str = "",
+) -> Tuple[str, str]:
+    """Produces concise, grounded English `(reason, one_line_summary)` matching official T3A style."""
+    atype = str(action_dict.get("action_type") or "").strip().lower()
+    instr = _clean_t3a_step_instruction(step_instr)
+
+    if atype == "click":
+        idx = action_dict["index"]
+        lbl = target_label or f"UI element {idx}"
+        reason = (
+            f'To make progress toward "{goal[:90]}", I should tap "{lbl}" (UI element {idx}).'
+            if not instr
+            else f'{instr.rstrip(".")}, so I will tap "{lbl}" (UI element {idx}).'
+        )
+        summary = f'Tapped "{lbl}" (element {idx}) and the screen updated.'
+        return reason, summary
+
+    if atype == "long_press":
+        idx = action_dict["index"]
+        lbl = target_label or f"UI element {idx}"
+        reason = (
+            f'Long-pressing "{lbl}" (UI element {idx}) opens the required context options.'
+            if not instr
+            else f'{instr.rstrip(".")}, so I will long-press "{lbl}" (UI element {idx}).'
+        )
+        summary = f'Long-pressed "{lbl}" (element {idx}) to reveal options.'
+        return reason, summary
+
+    if atype == "input_text":
+        idx = action_dict["index"]
+        txt = str(action_dict.get("text") or "")
+        lbl = target_label or f"input field {idx}"
+        reason = (
+            f'I need to enter "{txt[:60]}" into "{lbl}" (UI element {idx}) to continue the task.'
+            if not instr
+            else f'{instr.rstrip(".")}, so I will type "{txt[:60]}" into element {idx}.'
+        )
+        summary = f'Typed "{txt[:48]}" into "{lbl}" (element {idx}).'
+        return reason, summary
+
+    if atype == "scroll":
+        direction = str(action_dict.get("direction") or "down")
+        reason = (
+            f"The target content is not visible yet, so I should scroll {direction} to reveal more items."
+            if not instr
+            else f'{instr.rstrip(".")}, so I will scroll {direction}.'
+        )
+        summary = f"Scrolled {direction} to view additional content on the screen."
+        return reason, summary
+
+    if atype == "open_app":
+        app = str(action_dict.get("app_name") or "")
+        reason = f'The goal requires using "{app}", so I should open "{app}" directly with open_app.'
+        summary = f'Opened the "{app}" app.'
+        return reason, summary
+
+    if atype == "navigate_back":
+        reason = (
+            "I should navigate back to the previous screen to continue the task."
+            if not instr
+            else f'{instr.rstrip(".")}, so I will navigate back.'
+        )
+        summary = "Navigated back to the previous screen."
+        return reason, summary
+
+    if atype == "navigate_home":
+        reason = "I should return to the home screen to proceed with the next step."
+        summary = "Navigated back to the home screen."
+        return reason, summary
+
+    if atype == "wait":
+        reason = "The screen needs a moment to finish updating, so I should wait."
+        summary = "Waited for the screen to update."
+        return reason, summary
+
+    if atype == "keyboard_enter":
+        reason = "I should press Enter to submit the current input."
+        summary = "Pressed the Enter key."
+        return reason, summary
+
+    if atype == "answer":
+        ans = str(action_dict.get("text") or "")
+        reason = f'I have the information requested by the user, so I will answer "{ans[:80]}".'
+        summary = f'Answered the user: "{ans[:60]}".'
+        return reason, summary
+
+    if atype == "status":
+        st = str(action_dict.get("goal_status") or "complete").strip().lower()
+        if st == "complete":
+            reason = f'All required steps for "{goal[:90]}" have been carried out and the current screen reflects the desired result.'
+            summary = "Confirmed the goal is complete."
+        else:
+            reason = "The requested goal cannot be completed given the current device state and available information."
+            summary = "Marked the task as infeasible."
+        return reason, summary
+
+    return "Performing the next step toward the user goal.", "Completed the step."
+
+
+def _history_raw_to_t3a_lines(history_raw: Sequence[Dict[str, Any]]) -> List[str]:
+    """Converts structured `RawUiSnapshot.history_raw` events into clean English T3A history lines."""
+    lines: List[str] = []
+    for ev in history_raw:
+        if not isinstance(ev, dict):
+            continue
+        raw_desc = str(ev.get("desc") or "").strip()
+        if not raw_desc:
+            continue
+        desc = _LEGACY_ZH_HIST_EXACT.get(raw_desc)
+        if desc is None:
+            desc = raw_desc
+            for rx, builder in _LEGACY_ZH_HIST_PATTERNS:
+                m = rx.match(raw_desc)
+                if m:
+                    desc = builder(m)
+                    break
+        outcome = str(ev.get("outcome") or "").strip().upper()
+        suffix = ""
+        if outcome == "UNCHANGED":
+            suffix = " (no change on screen)"
+        elif outcome == "FAILED":
+            suffix = " (action failed)"
+        lines.append(f"Step {len(lines) + 1}: {desc}{suffix}")
+    return lines
+
+
+def mine_t3a_gxml_geometric_alts(
+    pruned: GroupedPrunedScreen,
+    gt_idx_0based: int,
+    action_type: str = "click",
+    *,
+    max_alts: int = 4,
+    max_norm_area: float = 0.45,
+) -> List[Dict[str, Any]]:
+    """
+    Mines geometrically equivalent 0-based `gxml_v2` alternatives for T3A `click` / `long_press`
+    using the `max_norm_area=0.45` guard (never returns giant containers or `gt_idx_0based`).
+    """
+    act = str(action_type or "").strip().lower()
+    if act not in ("click", "long_press") or max_alts <= 0:
+        return []
+    n_elems = len(pruned.elements)
+    if not (0 <= int(gt_idx_0based) < n_elems):
+        return []
+    cmd_act = "long_press" if act == "long_press" else "click_id"
+    alt_ids_1based = mine_grouped_geometric_alts(
+        pruned,
+        int(gt_idx_0based) + 1,
+        action=cmd_act,
+        max_alts=max_alts,
+        max_norm_area=max_norm_area,
+    )
+    alts: List[Dict[str, Any]] = []
+    for aid_1 in alt_ids_1based:
+        aid_0 = int(aid_1) - 1
+        if 0 <= aid_0 < n_elems and aid_0 != int(gt_idx_0based):
+            alts.append({"action_type": act, "index": aid_0})
+    return alts
+
+
+def _map_gt_action_to_t3a_gxml(
+    gt_raw: Dict[str, Any],
+    pruned: GroupedPrunedScreen,
+    gxml_elements: Sequence[GroupedUiElement],
+    *,
+    include_unlabeled_click: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], str, List[Dict[str, Any]]]:
+    """
+    Maps a raw action dict (`AndroidControl` / `RealMobile` / T3A / Commander) onto a 0-based
+    `gxml_v2` element list (`0 <= index < len(gxml_elements)`).
+    Returns `(t3a_action_dict, target_label, acceptable_alts_0based)`.
+    """
+    if not isinstance(gt_raw, dict) or not gt_raw:
+        return None, "", []
+
+    n_elems = len(gxml_elements)
+    raw_act = str(gt_raw.get("action_type") or gt_raw.get("action") or gt_raw.get("func") or "").strip().lower()
+    if not raw_act:
+        return None, "", []
+
+    if raw_act in ("click", "click_id", "tap", "long_press", "longpress", "longtap"):
+        t3a_act = "long_press" if raw_act in ("long_press", "longpress", "longtap") else "click"
+        hit_id_1based: Optional[int] = None
+        if gt_raw.get("index") is not None and not isinstance(gt_raw.get("index"), bool):
+            try:
+                cand_0 = int(gt_raw["index"])
+                if 0 <= cand_0 < n_elems:
+                    hit_id_1based = cand_0 + 1
+            except (TypeError, ValueError):
+                hit_id_1based = None
+        if hit_id_1based is None and gt_raw.get("id") is not None and not isinstance(gt_raw.get("id"), bool):
+            try:
+                cand_1 = int(gt_raw["id"])
+                if cand_1 in pruned.elements:
+                    hit_id_1based = cand_1
+            except (TypeError, ValueError):
+                hit_id_1based = None
+        if hit_id_1based is None and gt_raw.get("x") is not None and gt_raw.get("y") is not None:
+            hit_id_1based = match_point_to_grouped_element(pruned, int(gt_raw["x"]), int(gt_raw["y"]))
+        if hit_id_1based is None or hit_id_1based not in pruned.elements:
+            return None, "", []
+        idx_0based = hit_id_1based - 1
+        if not (0 <= idx_0based < n_elems):
+            return None, "", []
+        el = gxml_elements[idx_0based]
+        if (not include_unlabeled_click and el.is_unlabeled_icon) or el.state in ("disabled", "excluded", "text"):
+            return None, "", []
+        if is_forbidden_commit_text(el.label) or _PRIVATE_USE_RE.search(el.label) or len(el.label.strip()) < 1:
+            return None, "", []
+        alts = mine_t3a_gxml_geometric_alts(pruned, idx_0based, action_type=t3a_act, max_norm_area=0.45)
+        return {"action_type": t3a_act, "index": int(idx_0based)}, el.label, alts
+
+    if raw_act in ("input_text", "type", "search"):
+        txt = str(gt_raw.get("text") or "").strip()
+        if not txt or _PRIVATE_USE_RE.search(txt):
+            return None, "", []
+        in_id_1based: Optional[int] = None
+        if gt_raw.get("index") is not None and not isinstance(gt_raw.get("index"), bool):
+            try:
+                cand_0 = int(gt_raw["index"])
+                if 0 <= cand_0 < n_elems:
+                    in_id_1based = cand_0 + 1
+            except (TypeError, ValueError):
+                in_id_1based = None
+        if in_id_1based is None and gt_raw.get("id") is not None and not isinstance(gt_raw.get("id"), bool):
+            try:
+                cand_1 = int(gt_raw["id"])
+                if cand_1 > 0 and cand_1 in pruned.elements:
+                    in_id_1based = cand_1
+            except (TypeError, ValueError):
+                in_id_1based = None
+        if in_id_1based is None and gt_raw.get("x") is not None and gt_raw.get("y") is not None:
+            cand = match_point_to_grouped_element(pruned, int(gt_raw["x"]), int(gt_raw["y"]), prefer_editable=True)
+            if cand is not None:
+                in_id_1based = cand
+        if in_id_1based is None:
+            cand_in = find_input_element_id(pruned)
+            if cand_in > 0:
+                in_id_1based = cand_in
+        if in_id_1based is None or in_id_1based not in pruned.elements:
+            return None, "", []
+        idx_0based = in_id_1based - 1
+        if not (0 <= idx_0based < n_elems):
+            return None, "", []
+        el_in = gxml_elements[idx_0based]
+        if el_in.state in ("disabled", "excluded") or is_forbidden_commit_text(el_in.label):
+            return None, "", []
+        return {"action_type": "input_text", "text": txt, "index": int(idx_0based)}, el_in.label, []
+
+    if raw_act in ("scroll", "swipe"):
+        s_dir = str(gt_raw.get("direction") or "down").strip().lower()
+        if s_dir not in ("up", "down", "left", "right"):
+            return None, "", []
+        if s_dir in ("up", "down") and not _is_scrollable_screen(pruned):
+            return None, "", []
+        return {"action_type": "scroll", "direction": s_dir}, "", []
+
+    if raw_act in ("navigate_back", "back"):
+        return {"action_type": "navigate_back"}, "", []
+
+    if raw_act in ("navigate_home", "home"):
+        return {"action_type": "navigate_home"}, "", []
+
+    if raw_act in ("open_app", "open"):
+        app_name = str(gt_raw.get("app_name") or gt_raw.get("text") or gt_raw.get("app") or "").strip()
+        if not app_name or _PRIVATE_USE_RE.search(app_name):
+            return None, "", []
+        return {"action_type": "open_app", "app_name": app_name}, "", []
+
+    if raw_act == "wait":
+        return {"action_type": "wait"}, "", []
+
+    if raw_act == "keyboard_enter":
+        return {"action_type": "keyboard_enter"}, "", []
+
+    if raw_act in ("answer", "speak"):
+        ans = re.sub(r"\s+", " ", str(gt_raw.get("text") or "").strip())
+        if not ans or _PRIVATE_USE_RE.search(ans):
+            return None, "", []
+        return {"action_type": "answer", "text": ans}, "", []
+
+    if raw_act in ("terminate", "status", "complete", "finish"):
+        raw_st = str(gt_raw.get("goal_status") or gt_raw.get("status") or "complete").strip().lower()
+        goal_status = "infeasible" if raw_st in ("fail", "failed", "infeasible", "impossible", "error") else "complete"
+        return {"action_type": "status", "goal_status": goal_status}, "", []
+
+    return None, "", []
+
+
+def render_snapshot_to_t3a_gxml(
+    snapshot: RawUiSnapshot,
+    *,
+    history_lines: Optional[Sequence[str]] = None,
+    runtime_slim: bool = True,
+    include_unlabeled_click: bool = False,
+    pruned_override: Optional[GroupedPrunedScreen] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Renders a `RawUiSnapshot` into the controlled single-variable `t3a_gxml_v2` format:
+      - Verbatim official AndroidWorld `t3a.T3A` outer shell (`build_t3a_action_prompt`, no system prompt)
+      - 0-based `gxml_v2` compressed UI (`format_gxml_v2_for_t3a`, strictly `[0]..[N-1]`, ZERO off-by-one)
+      - Official T3A assistant target `Reason: ...\nAction: {"action_type": ...}` with 0-based indices
+      - Geometric `acceptable_alts` (0-based, `max_norm_area=0.45`) stored in BOTH `label` & return dict.
+
+    100% byte-identical to `T3AGroupedXmlAgent` in AndroidWorld evaluation.
+    """
+    if pruned_override is not None:
+        pruned = pruned_override
+    else:
+        raw_root = dict_to_raw_xml_node(snapshot.raw_tree)
+        excl_keys: Optional[Set[str]] = {str(s) for s in snapshot.excluded if str(s).strip()} or None
+        pruned = _call_prune_tree(
+            raw_root,
+            screen_w=snapshot.screen_w,
+            screen_h=snapshot.screen_h,
+            excluded_norm_keys=excl_keys,
+            ime_top_px=snapshot.ime_top_px,
+            runtime_slim=runtime_slim,
+        )
+        pruned = _maybe_fuse_ocr(pruned, snapshot, excluded_norm_keys=excl_keys)
+
+    gxml_0based_text, gxml_elements = t3a.format_gxml_v2_for_t3a(pruned)
+    action_dict, target_label, acceptable_alts = _map_gt_action_to_t3a_gxml(
+        snapshot.gt_action_raw,
+        pruned,
+        gxml_elements,
+        include_unlabeled_click=include_unlabeled_click,
+    )
+    if action_dict is None:
+        return None
+
+    step_instr = str((snapshot.gt_action_raw or {}).get("step_instruction") or "")
+    reason, one_line_summary = build_t3a_reason_and_summary(
+        action_dict,
+        snapshot.goal,
+        step_instr=step_instr,
+        target_label=target_label,
+    )
+    eff_history = list(history_lines) if history_lines is not None else _history_raw_to_t3a_lines(snapshot.history_raw)
+    user_prompt = t3a.build_t3a_action_prompt(
+        goal=snapshot.goal,
+        history=eff_history,
+        ui_elements_description=gxml_0based_text,
+    )
+    action_json_str = json.dumps(action_dict, ensure_ascii=False)
+    assistant_text = f"Reason: {reason}\nAction: {action_json_str}"
+
+    label_obj: Dict[str, Any] = dict(action_dict)
+    if action_dict["action_type"] in ("click", "long_press"):
+        label_obj["acceptable_alts"] = list(acceptable_alts)
+
+    valid_indices = list(range(len(gxml_elements)))
+    index_labels = {str(i): el.label for i, el in enumerate(gxml_elements)}
+
+    return {
+        "user": user_prompt,
+        "assistant": assistant_text,
+        "action_dict": action_dict,
+        "action_json": action_json_str,
+        "reason": reason,
+        "summary": one_line_summary,
+        "label": label_obj,
+        "acceptable_alts": acceptable_alts,
+        "valid_indices": valid_indices,
+        "index_labels": index_labels,
+        "gxml_0based_text": gxml_0based_text,
+        "gxml_elements": gxml_elements,
+        "pruned": pruned,
+        "xml_fp": _xml_fp(pruned),
+        "history_lines": eff_history,
+        "ui_format": T3A_GXML_UI_FORMAT,
+        "schema_version": get_gxml_schema_version(),
+        "pruner_hash": compute_pruner_hash(),
+        "prompt_hash": t3a.get_t3a_prompt_hash(),
+        "est_tokens": est_tok(gxml_0based_text),
         "prompt_chars": len(user_prompt),
     }

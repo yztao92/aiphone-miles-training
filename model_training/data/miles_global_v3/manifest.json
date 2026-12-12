@@ -1,8 +1,9 @@
 {
   "dataset_version": "miles_global_v3",
-  "gui_format": "grouped_xml",
+  "gui_format": "t3a_gxml_v2",
+  "ui_format": "t3a_gxml_v2",
   "schema_version": "gxml_v2",
-  "created_utc": "2026-12-10T10:24:55Z",
+  "created_utc": "2026-12-12T04:42:32Z",
   "git_commit": "7536ade9025d2ef7fbde06a8e84db64720f9e53b",
   "config": {
     "ratios": {
@@ -40,110 +41,113 @@
       "seed": 2026,
       "force": false,
       "resolved_out_dir": "model_training/data/miles_global_v3",
-      "resolved_gui_format": "grouped_xml"
+      "resolved_gui_format": "t3a_gxml_v2"
     }
   },
   "files": {
     "sft_train": {
       "filename": "sft_train.jsonl",
-      "rows": 39082,
-      "bytes": 263189005,
-      "sha256": "b89b4cbd9fa1acd4d4f1cd6c402efb3629e3178b7d88f38d3f87509c6c200f8a"
+      "rows": 39104,
+      "bytes": 359558960,
+      "sha256": "c912f43317896137722621c14871e83707e42dd348526c74c26073b8cfc6f394"
     },
     "sft_val": {
       "filename": "sft_val.jsonl",
-      "rows": 2083,
-      "bytes": 14029150,
-      "sha256": "008f0edcc6de2d459625d0828063bf8230a5c07241ebaf9f4dc72f41ee101c5c"
+      "rows": 2045,
+      "bytes": 18660615,
+      "sha256": "6bdfb9c69b6ee0c38ee37c599b09479fb72dccad36baf22cf2d5c818b893f300"
     },
     "sft_smoke_128": {
       "filename": "sft_smoke_128.jsonl",
       "rows": 128,
-      "bytes": 824498,
-      "sha256": "ab0080bb590d1b70ec171d97db50122f9629737a905df95e55bdae3f3581d723"
+      "bytes": 1114132,
+      "sha256": "40d8650363a5667583878087678d72b4b3e54cf8382bf1eae11bcc4d8b1940a4"
     },
     "rl_train": {
       "filename": "rl_train.jsonl",
-      "rows": 70423,
-      "bytes": 569858141,
-      "sha256": "44e30e6423acabd30a71541d93b5eac8123246d86a6c1ab42bcc2530a19b13f4"
+      "rows": 70504,
+      "bytes": 739367706,
+      "sha256": "6717ca2cba476ae6bda5af1aac7aa91854a11a58fa057bba1cc3bc56d27642a7"
     },
     "rl_val": {
       "filename": "rl_val.jsonl",
-      "rows": 3720,
-      "bytes": 30079185,
-      "sha256": "ab4b8a8e802e9a4acfec68dbe60c3188804c94487562426383007e74dc5864f5"
+      "rows": 3624,
+      "bytes": 38267591,
+      "sha256": "c6311be60b167ad52cd849c3aabfa8dc73b76738c1b7c6f8d91997b46c14ee89"
     },
     "rl_smoke_128": {
       "filename": "rl_smoke_128.jsonl",
       "rows": 128,
-      "bytes": 853603,
-      "sha256": "406fc842625e213263e515e1aab6fa861c47f66eac20f452715584eeefcdbc50"
+      "bytes": 1122855,
+      "sha256": "37dcb383e17a375bcc7eaef35967c66fdcdf07b399d335ec2e7181f9a381fb52"
     },
     "dpo_train": {
       "filename": "dpo_train.jsonl",
-      "rows": 8451,
-      "bytes": 31511937,
-      "sha256": "2562ef97906277aa85ea87d166a1bd20d3227b9c7ac1a3cba9812932a0b1807e"
+      "rows": 8442,
+      "bytes": 31536746,
+      "sha256": "416b2c0ded7b72525c25a77f8fbed6378fa191238070ed0b3de7fdabe203aca5"
     },
     "dpo_val": {
       "filename": "dpo_val.jsonl",
-      "rows": 441,
-      "bytes": 1625923,
-      "sha256": "702b0896c2d36802527f92687dc9518df40d8db773de2bb681d1b31adc1c3af1"
+      "rows": 449,
+      "bytes": 1606221,
+      "sha256": "07b95bacd4b59a9fd0606bd1a0ba3543d73c8c4557e2ce3014837bfa85c38ef7"
     }
   },
   "health_metrics": {
-    "gui_format": "grouped_xml",
+    "gui_format": "t3a_gxml_v2",
+    "ui_format": "t3a_gxml_v2",
     "gui_bucket": "android_gxml",
     "schema_version": "gxml_v2",
     "pruner_hash": "193a9bd17f57",
-    "prompt_hash": "520da9963fdf",
-    "parallel_share_sft": 30.82,
-    "parallel_share_rl": 23.91,
-    "bucket1_call_share_sft": 68.03,
-    "bucket1_call_share_rl": 68.0,
+    "prompt_hash": "25fbfbe9e22d",
+    "parallel_share_sft": 30.95,
+    "parallel_share_rl": 24.02,
+    "bucket1_call_share_sft": 68.17,
+    "bucket1_call_share_rl": 68.15,
     "mt_source_share_sft": {
       "apigen_mt": 39.08,
       "toolace": 7.54,
       "toucan": 53.38
     },
     "mt_source_share_rl": {
-      "apigen_mt": 51.93,
-      "toolace": 5.33,
-      "toucan": 42.73
+      "apigen_mt": 51.9,
+      "toolace": 5.31,
+      "toucan": 42.79
     },
     "t3a_infeasible_pct": 0.0,
     "t3a_infeasible_pct_rl": 0.0,
-    "t3a_infeasible_unique_goals": 0,
-    "t3a_infeasible_unique_goals_sft": 0,
-    "t3a_infeasible_unique_goals_rl": 0,
+    "t3a_infeasible_unique_goals": 245,
+    "t3a_infeasible_unique_goals_sft": 167,
+    "t3a_infeasible_unique_goals_rl": 224,
     "t3a_stale_wait_infeasible_count": 0,
     "t3a_click_alts_coverage_pct": 0.0,
-    "gxml_infeasible_pct": 1.73,
-    "gxml_infeasible_pct_rl": 1.74,
-    "gxml_infeasible_unique_goals": 237,
-    "gxml_click_alts_coverage_pct": 1.25,
+    "gxml_infeasible_pct": 1.59,
+    "gxml_infeasible_pct_rl": 1.6,
+    "gxml_infeasible_unique_goals": 245,
+    "gxml_summary_pct": 5.95,
+    "gxml_summary_pct_rl": 6.03,
+    "gxml_click_alts_coverage_pct": 1.46,
     "gui_prompt_char_stats": {
-      "count": 31714,
-      "min": 119,
-      "p50": 564,
-      "p95": 916,
-      "max": 1380,
-      "mean": 584.49
+      "count": 31802,
+      "min": 3994,
+      "p50": 7500,
+      "p95": 8454,
+      "max": 15757,
+      "mean": 7453.1
     },
     "gui_est_tok_stats": {
-      "count": 31714,
-      "min": 16,
-      "p50": 155,
-      "p95": 311,
-      "max": 433,
-      "mean": 167.08
+      "count": 31802,
+      "min": 17,
+      "p50": 160,
+      "p95": 318,
+      "max": 719,
+      "mean": 176.73
     },
-    "apigen_abstain_count": 12,
+    "apigen_abstain_count": 13,
     "apigen_abstain_count_total": 13,
-    "dpo_train_count": 8451,
-    "dpo_val_count": 441,
+    "dpo_train_count": 8442,
+    "dpo_val_count": 449,
     "zero_overlap_gates": {
       "sft_train_val_prompt_overlap": 0,
       "rl_train_val_prompt_overlap": 0,
@@ -162,5 +166,5 @@
     "tau2_res_ids": 50
   },
   "pruner_hash": "193a9bd17f57",
-  "prompt_hash": "520da9963fdf"
+  "prompt_hash": "25fbfbe9e22d"
 }

@@ -94,9 +94,11 @@ from miles_reward import (  # noqa: E402
 )
 from pruner_grouped_xml import prune_tree_grouped_xml  # noqa: E402
 from raw_ui_ir import (  # noqa: E402
+    T3A_GXML_UI_FORMAT,
     RawUiSnapshot,
     ac_forest_to_raw_tree,
     compute_pruner_hash,
+    dict_to_raw_xml_node,
     est_tok,
     find_input_element_id as gxml_find_input_id,
     get_gxml_schema_version,
@@ -105,6 +107,7 @@ from raw_ui_ir import (  # noqa: E402
     iter_snapshots_gz,
     match_point_to_grouped_element as gxml_match_point,
     raw_xml_node_to_dict,
+    render_snapshot_to_t3a_gxml,
     render_snapshot_to_v1compat,
     write_snapshots_gz,
 )
@@ -116,9 +119,12 @@ from t3a_formatter import (  # noqa: E402
     build_t3a_action_prompt,
     build_t3a_summary_prompt,
     decode_ac_forest_to_t3a_elements,
+    extract_gxml_v2_valid_indices,
     extract_ui_elements_description_from_t3a_prompt,
     find_t3a_input_index,
+    format_gxml_v2_for_t3a,
     format_t3a_ui_elements_list,
+    get_t3a_prompt_hash,
     match_point_to_t3a_index,
     mine_t3a_geometric_alts,
     synthesize_t3a_infeasible_from_ui_desc,
@@ -2884,6 +2890,292 @@ def _package_gxml_snapshot_item(
     )
 
 
+def _package_t3a_gxml_step_item(
+    *,
+    prompt: str,
+    response: str,
+    label: Dict[str, Any],
+    valid_indices: List[int],
+    index_labels: Dict[str, str],
+    must_not_complete: bool,
+    subtype: str,
+    group_key: str,
+    pkg: str,
+    dedup_key: str,
+    schema_version: str,
+    pruner_hash: str,
+    prompt_hash: str,
+    est_tokens: int,
+    task_type: str = "android_t3a",
+    acceptable_alts: Optional[List[Dict[str, Any]]] = None,
+    infeasible_pool_version: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Packages one controlled single-variable `t3a_gxml_v2` step (official T3A shell + 0-based `gxml_v2` UI)
+    into SFT + RL records under `bucket="android_gxml"` and self-verifies `score == 1.0`.
+    """
+    prompt_c = (prompt or "").strip()
+    resp_c = (response or "").strip()
+    if not prompt_c or not resp_c:
+        return None
+    max_chars = 32000 if task_type == "android_t3a_summary" else 24000
+    if len(prompt_c) > max_chars:
+        return None
+
+    label_out = dict(label)
+    metadata: Dict[str, Any] = {
+        "tools": None,
+        "task_type": task_type,
+        "bucket": "android_gxml",
+        "source": "android_control_gxml",
+        "subtype": subtype,
+        "group_key": group_key,
+        "pkg": pkg,
+        "ui_format": T3A_GXML_UI_FORMAT,
+        "schema_version": schema_version,
+        "pruner_hash": pruner_hash,
+        "prompt_hash": prompt_hash,
+        "valid_indices": list(valid_indices),
+        "index_labels": dict(index_labels),
+        "est_tokens": int(est_tokens),
+        "prompt_chars": len(prompt_c),
+    }
+    if task_type == "android_t3a":
+        metadata["must_not_complete"] = bool(must_not_complete)
+        if acceptable_alts is not None:
+            alts_copy = [dict(a) for a in acceptable_alts]
+            metadata["acceptable_alts"] = alts_copy
+            label_out["acceptable_alts"] = [dict(a) for a in alts_copy]
+        if infeasible_pool_version:
+            metadata["infeasible_pool_version"] = str(infeasible_pool_version)
+
+    chk = score_miles_sample(resp_c, label_out, metadata)
+    if chk["score"] < 0.999:
+        return None
+
+    sft_rec = {
+        "messages": [
+            {"role": "user", "content": prompt_c},
+            {"role": "assistant", "content": resp_c},
+        ],
+        "metadata": dict(metadata),
+    }
+    rl_rec = {
+        "prompt": [{"role": "user", "content": prompt_c}],
+        "label": label_out,
+        "metadata": dict(metadata),
+    }
+    return _pack_shard_item(
+        bucket="android_gxml",
+        source="android_control_gxml",
+        subtype=subtype,
+        group_key=group_key,
+        sft_record=sft_rec,
+        rl_records=[rl_rec],
+        dedup_key=dedup_key,
+    )
+
+
+def render_t3a_gxml_items_from_snapshots(
+    snapshots: Sequence[RawUiSnapshot],
+    *,
+    summary_prob: float = 0.25,
+) -> List[Dict[str, Any]]:
+    """
+    Deterministically renders a sequence of canonical `RawUiSnapshot` records (e.g. from `ac_ir_XX.jsonl.gz`)
+    into controlled single-variable `t3a_gxml_v2` SFT + RL items (100% byte-identical to `T3AGroupedXmlAgent`):
+      - Official verbatim T3A outer shell (no system message),
+      - Strictly 0-based `[0]..[N-1]` `gxml_v2` UI block,
+      - Official T3A `Reason: ...\\nAction: {...}` targets + geometric 0-based `acceptable_alts`,
+      - Official T3A before/after `SUMMARIZATION` turns (~6% after assembly cap),
+      - Multi-step `t3a_infeasible` turns synthesized directly on 0-based `gxml_v2` UI.
+    """
+    pruner_hash = compute_pruner_hash()
+    schema_version = get_gxml_schema_version()
+    prompt_hash = get_t3a_prompt_hash()
+
+    # Group snapshots by episode_id preserving exact order
+    episodes: List[Tuple[str, List[RawUiSnapshot]]] = []
+    ep_index: Dict[str, int] = {}
+    for snap in snapshots:
+        ep_id = str(snap.episode_id or "")
+        pos = ep_index.get(ep_id)
+        if pos is None:
+            ep_index[ep_id] = len(episodes)
+            episodes.append((ep_id, [snap]))
+        else:
+            episodes[pos][1].append(snap)
+
+    rows: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+
+    for ep_id, ep_snaps in episodes:
+        if not ep_snaps:
+            continue
+        first_meta = ep_snaps[0].metadata or {}
+        if ep_id.endswith("_inf") or bool(first_meta.get("is_infeasible")):
+            for snap in ep_snaps:
+                raw_root = dict_to_raw_xml_node(snap.raw_tree)
+                pruned = prune_tree_grouped_xml(
+                    raw_root, screen_w=snap.screen_w, screen_h=snap.screen_h, runtime_slim=True
+                )
+                if len(pruned.elements) < 4:
+                    continue
+                gxml_0based_text, gxml_elements = format_gxml_v2_for_t3a(pruned)
+                seed_int = int(_sha1_hex(f"{snap.episode_id}|{snap.step_idx}|t3a_gxml_inf")[:8], 16)
+                synth = synthesize_t3a_infeasible_from_ui_desc(
+                    gxml_0based_text,
+                    rng=random.Random(seed_int),
+                    variant=seed_int,
+                )
+                if synth is None:
+                    continue
+                inf_prompt, inf_resp, inf_label, inf_goal = synth
+                valid_indices = list(range(len(gxml_elements)))
+                index_labels = {str(i): el.label for i, el in enumerate(gxml_elements)}
+                dedup_key = _sha1_hex(f"t3a_gxml_inf|{inf_goal}|{_gxml_screen_fp(pruned)}")
+                it = _package_t3a_gxml_step_item(
+                    prompt=inf_prompt,
+                    response=inf_resp,
+                    label=inf_label,
+                    valid_indices=valid_indices,
+                    index_labels=index_labels,
+                    must_not_complete=True,
+                    subtype="t3a_infeasible",
+                    group_key=snap.episode_id,
+                    pkg=snap.pkg,
+                    dedup_key=dedup_key,
+                    schema_version=schema_version,
+                    pruner_hash=pruner_hash,
+                    prompt_hash=prompt_hash,
+                    est_tokens=est_tok(gxml_0based_text),
+                    task_type="android_t3a",
+                    infeasible_pool_version="v2",
+                )
+                if it is not None and it["dedup_key"] not in seen:
+                    seen.add(it["dedup_key"])
+                    rows.append(it)
+            continue
+
+        # Real episode: prune every snapshot once, track authentic T3A history lines, emit action + summary turns
+        pruned_list = [
+            prune_tree_grouped_xml(
+                dict_to_raw_xml_node(s.raw_tree),
+                screen_w=s.screen_w,
+                screen_h=s.screen_h,
+                runtime_slim=True,
+            )
+            for s in ep_snaps
+        ]
+        history_lines: List[str] = []
+        ep_rng = random.Random(int(_sha1_hex(f"t3a_gxml_ep|{ep_id}")[:8], 16))
+        summary_emitted = False
+
+        for k, snap in enumerate(ep_snaps):
+            pruned = pruned_list[k]
+            if len(pruned.elements) < 3:
+                continue
+            rendered = render_snapshot_to_t3a_gxml(
+                snap,
+                history_lines=history_lines,
+                runtime_slim=True,
+                pruned_override=pruned,
+            )
+            if rendered is None:
+                continue
+
+            act_dict = rendered["action_dict"]
+            atype = str(act_dict.get("action_type") or "")
+            snap_meta = snap.metadata or {}
+            is_infeasible = bool(snap_meta.get("is_infeasible")) or (
+                atype == "status" and str(act_dict.get("goal_status") or "").lower() == "infeasible"
+            )
+            is_complete = bool(snap_meta.get("is_terminal")) or (
+                atype == "status" and str(act_dict.get("goal_status") or "").lower() == "complete"
+            )
+            must_not_complete = bool(snap_meta.get("must_not_complete", not is_complete))
+            if is_infeasible:
+                subtype = "t3a_infeasible"
+            elif is_complete:
+                subtype = "t3a_complete"
+            else:
+                subtype = f"t3a_{atype}"
+
+            alts: Optional[List[Dict[str, Any]]] = (
+                list(rendered["acceptable_alts"]) if atype in ("click", "long_press") else None
+            )
+            dedup_key = _sha1_hex(f"t3a_gxml|{snap.goal}|{rendered['xml_fp']}|{rendered['action_json']}")
+            it = _package_t3a_gxml_step_item(
+                prompt=rendered["user"],
+                response=rendered["assistant"],
+                label=rendered["label"],
+                valid_indices=rendered["valid_indices"],
+                index_labels=rendered["index_labels"],
+                must_not_complete=must_not_complete,
+                subtype=subtype,
+                group_key=snap.episode_id,
+                pkg=snap.pkg,
+                dedup_key=dedup_key,
+                schema_version=schema_version,
+                pruner_hash=pruner_hash,
+                prompt_hash=prompt_hash,
+                est_tokens=int(rendered["est_tokens"]),
+                task_type="android_t3a",
+                acceptable_alts=alts,
+                infeasible_pool_version=("v2" if is_infeasible else None),
+            )
+            if it is not None and it["dedup_key"] not in seen:
+                seen.add(it["dedup_key"])
+                rows.append(it)
+
+            # Emit at most 1 authentic before/after T3A SUMMARIZATION sample per episode using 0-based `gxml_v2`
+            if (
+                (not is_complete)
+                and (not is_infeasible)
+                and (not summary_emitted)
+                and (k + 1 < len(ep_snaps))
+                and (ep_snaps[k + 1].step_idx == snap.step_idx + 1)
+                and len(pruned_list[k + 1].elements) >= 3
+                and (summary_prob >= 1.0 or ep_rng.random() < summary_prob)
+            ):
+                after_gxml_0based, _ = format_gxml_v2_for_t3a(pruned_list[k + 1])
+                sum_prompt = build_t3a_summary_prompt(
+                    goal=snap.goal,
+                    action=rendered["action_json"],
+                    reason=rendered["reason"],
+                    before_elements=rendered["gxml_0based_text"],
+                    after_elements=after_gxml_0based,
+                )
+                sum_item = _package_t3a_gxml_step_item(
+                    prompt=sum_prompt,
+                    response=rendered["summary"],
+                    label={"summary": rendered["summary"]},
+                    valid_indices=[],
+                    index_labels={},
+                    must_not_complete=False,
+                    subtype="t3a_summary",
+                    group_key=snap.episode_id,
+                    pkg=snap.pkg,
+                    dedup_key=_sha1_hex(f"t3a_gxml_sum|{snap.episode_id}|{snap.step_idx}"),
+                    schema_version=schema_version,
+                    pruner_hash=pruner_hash,
+                    prompt_hash=prompt_hash,
+                    est_tokens=est_tok(rendered["gxml_0based_text"]) + est_tok(after_gxml_0based),
+                    task_type="android_t3a_summary",
+                )
+                if sum_item is not None and sum_item["dedup_key"] not in seen:
+                    seen.add(sum_item["dedup_key"])
+                    rows.append(sum_item)
+                    summary_emitted = True
+
+            if not is_complete and not is_infeasible:
+                history_lines.append(
+                    f"Step {len(history_lines) + 1}: Action selected: {rendered['action_json']}. {rendered['summary']}"
+                )
+
+    return rows
+
+
 def extract_android_control_gxml_episode(
     fmap: Dict[str, Any],
     episode_key: str,
@@ -2891,12 +3183,14 @@ def extract_android_control_gxml_episode(
     *,
     terminal_keep_prob: float = 0.22,
     infeasible_prob: float = 0.08,
+    summary_prob: float = 0.25,
     heldout_pkgs: Optional[Set[str]] = None,
+    ui_format: str = T3A_GXML_UI_FORMAT,
 ) -> Tuple[List[RawUiSnapshot], List[Dict[str, Any]]]:
     """
     Converts one AndroidControl TFRecord `fmap` into:
       1) Canonical `RawUiSnapshot` records (persisted as compact `.jsonl.gz` IR shards), and
-      2) Rendered Grouped-XML vNext (`gxml_v2`) `v1compat` SFT + RL items.
+      2) Rendered Grouped-XML vNext (`gxml_v2`) SFT + RL items (`t3a_gxml_v2` default; legacy `v1compat` optional).
     """
     if "goal" not in fmap or "actions" not in fmap or "accessibility_trees" not in fmap:
         return [], []
@@ -2930,6 +3224,7 @@ def extract_android_control_gxml_episode(
     pruner_hash = compute_pruner_hash()
     schema_version = get_gxml_schema_version()
     prompt_hash = get_prompt_hash()
+    use_t3a_gxml = ui_format == T3A_GXML_UI_FORMAT
 
     snapshots_out: List[RawUiSnapshot] = []
     items_out: List[Dict[str, Any]] = []
@@ -2984,37 +3279,35 @@ def extract_android_control_gxml_episode(
             history_raw=[dict(e) for e in history_events],
             metadata={"must_not_complete": True},
         )
-        item = _package_gxml_snapshot_item(
-            snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
-        )
-        if item is not None:
+        if use_t3a_gxml:
+            rendered_chk = render_snapshot_to_t3a_gxml(snap, history_lines=[], runtime_slim=True, pruned_override=pruned)
+            if rendered_chk is None:
+                continue
             snapshots_out.append(snap)
-            items_out.append(item)
             usable_steps += 1
-
-            # Append structured Kotlin `HistoryRenderer` event using grounded label
-            lbl_obj = item["rl"][0]["label"]
-            c_act = str(lbl_obj.get("action") or "")
+            act_d = rendered_chk["action_dict"]
+            t_act = str(act_d.get("action_type") or "")
             outcome = "NEW_PAGE" if pkg_next != pkg_cur else "UPDATED"
-            if c_act == "open":
+            if t_act == "open_app":
                 ev_kind = "OPEN_APP"
-                ev_desc = f"打开应用「{str(lbl_obj.get('text') or '')[:16]}」"
+                ev_desc = f"打开应用「{str(act_d.get('app_name') or '')[:16]}」"
                 outcome = "HOME" if pkg_next != pkg_cur else "UPDATED"
-            elif c_act in ("click_id", "long_press"):
+            elif t_act in ("click", "long_press"):
                 ev_kind = "ACTION"
-                verb = "长按" if c_act == "long_press" else "点击"
-                ev_desc = f"{verb}「{str(lbl_obj.get('label') or '')[:12]}」"
-            elif c_act == "type":
+                verb = "长按" if t_act == "long_press" else "点击"
+                lbl_s = str(rendered_chk["index_labels"].get(str(act_d.get("index")), ""))[:12]
+                ev_desc = f"{verb}「{lbl_s}」"
+            elif t_act == "input_text":
                 ev_kind = "ACTION"
-                ev_desc = f"输入「{str(lbl_obj.get('text') or '')[:12]}」"
-            elif c_act == "scroll":
+                ev_desc = f"输入「{str(act_d.get('text') or '')[:12]}」"
+            elif t_act == "scroll":
                 ev_kind = "ACTION"
                 d_map = {"down": "向下滑动页面", "up": "向上滑动页面", "left": "向左滑动页面", "right": "向右滑动页面"}
-                ev_desc = d_map.get(str(lbl_obj.get("direction") or "down"), "向下滑动页面")
-            elif c_act == "back":
+                ev_desc = d_map.get(str(act_d.get("direction") or "down"), "向下滑动页面")
+            elif t_act == "navigate_back":
                 ev_kind = "ACTION"
                 ev_desc = "返回上一页"
-            elif c_act == "home":
+            elif t_act == "navigate_home":
                 ev_kind = "ACTION"
                 ev_desc = "返回桌面"
                 outcome = "HOME"
@@ -3022,8 +3315,47 @@ def extract_android_control_gxml_episode(
                 ev_kind = "ACTION"
                 ev_desc = "操作页面"
             history_events.append({"kind": ev_kind, "subgoal_idx": 0, "desc": ev_desc, "outcome": outcome})
+        else:
+            item = _package_gxml_snapshot_item(
+                snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+            )
+            if item is not None:
+                snapshots_out.append(snap)
+                items_out.append(item)
+                usable_steps += 1
 
-    # Controlled terminal `terminate(done)` on verified final screen
+                # Append structured Kotlin `HistoryRenderer` event using grounded label
+                lbl_obj = item["rl"][0]["label"]
+                c_act = str(lbl_obj.get("action") or "")
+                outcome = "NEW_PAGE" if pkg_next != pkg_cur else "UPDATED"
+                if c_act == "open":
+                    ev_kind = "OPEN_APP"
+                    ev_desc = f"打开应用「{str(lbl_obj.get('text') or '')[:16]}」"
+                    outcome = "HOME" if pkg_next != pkg_cur else "UPDATED"
+                elif c_act in ("click_id", "long_press"):
+                    ev_kind = "ACTION"
+                    verb = "长按" if c_act == "long_press" else "点击"
+                    ev_desc = f"{verb}「{str(lbl_obj.get('label') or '')[:12]}」"
+                elif c_act == "type":
+                    ev_kind = "ACTION"
+                    ev_desc = f"输入「{str(lbl_obj.get('text') or '')[:12]}」"
+                elif c_act == "scroll":
+                    ev_kind = "ACTION"
+                    d_map = {"down": "向下滑动页面", "up": "向上滑动页面", "left": "向左滑动页面", "right": "向右滑动页面"}
+                    ev_desc = d_map.get(str(lbl_obj.get("direction") or "down"), "向下滑动页面")
+                elif c_act == "back":
+                    ev_kind = "ACTION"
+                    ev_desc = "返回上一页"
+                elif c_act == "home":
+                    ev_kind = "ACTION"
+                    ev_desc = "返回桌面"
+                    outcome = "HOME"
+                else:
+                    ev_kind = "ACTION"
+                    ev_desc = "操作页面"
+                history_events.append({"kind": ev_kind, "subgoal_idx": 0, "desc": ev_desc, "outcome": outcome})
+
+    # Controlled terminal `terminate(done)` / `status(complete)` on verified final screen
     if not blocked_danger and usable_steps >= 2 and rng.random() < terminal_keep_prob:
         last_tree, last_sw, last_sh, last_pkg, last_pruned, _ = decoded_trees[-1]
         if last_tree is not None and len(last_pruned.elements) >= 3:
@@ -3045,31 +3377,48 @@ def extract_android_control_gxml_episode(
                 history_raw=[dict(e) for e in history_events],
                 metadata={"must_not_complete": False, "is_terminal": True},
             )
-            term_item = _package_gxml_snapshot_item(
-                term_snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
-            )
-            if term_item is not None:
+            if use_t3a_gxml:
                 snapshots_out.append(term_snap)
-                items_out.append(term_item)
+            else:
+                term_item = _package_gxml_snapshot_item(
+                    term_snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+                )
+                if term_item is not None:
+                    snapshots_out.append(term_snap)
+                    items_out.append(term_item)
 
-    # Synthesize grounded multi-step infeasible sample (`terminate(fail)`) on a real screen
+    # Synthesize grounded multi-step infeasible sample on a real screen
     if usable_steps >= 1 and rng.random() < infeasible_prob and snapshots_out:
         base_snap = snapshots_out[rng.randrange(len(snapshots_out))]
         variant = int(_sha1_hex(f"{episode_key}|{base_snap.step_idx}")[:8], 16)
         inf_snap = synthesize_gxml_infeasible_snapshot(base_snap, rng=rng, variant=variant)
         if inf_snap is not None:
-            inf_item = _package_gxml_snapshot_item(
-                inf_snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
-            )
-            if inf_item is not None:
+            if use_t3a_gxml:
                 snapshots_out.append(inf_snap)
-                items_out.append(inf_item)
+            else:
+                inf_item = _package_gxml_snapshot_item(
+                    inf_snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+                )
+                if inf_item is not None:
+                    snapshots_out.append(inf_snap)
+                    items_out.append(inf_item)
+
+    if use_t3a_gxml:
+        items_out = render_t3a_gxml_items_from_snapshots(snapshots_out, summary_prob=summary_prob)
 
     return snapshots_out, items_out
 
 
-def render_gxml_items_from_ir_shard(ir_path: Path) -> List[Dict[str, Any]]:
-    """Deterministically re-renders a persisted `ac_ir_XX.jsonl.gz` shard through current `pruner_grouped_xml` + prompt."""
+def render_gxml_items_from_ir_shard(
+    ir_path: Path,
+    *,
+    ui_format: str = T3A_GXML_UI_FORMAT,
+    summary_prob: float = 0.25,
+) -> List[Dict[str, Any]]:
+    """Deterministically re-renders a persisted `ac_ir_XX.jsonl.gz` shard offline (zero GCS download)."""
+    if ui_format == T3A_GXML_UI_FORMAT:
+        return render_t3a_gxml_items_from_snapshots(list(iter_snapshots_gz(ir_path)), summary_prob=summary_prob)
+
     pruner_hash = compute_pruner_hash()
     schema_version = get_gxml_schema_version()
     prompt_hash = get_prompt_hash()
@@ -3092,6 +3441,7 @@ def _rendered_gxml_shard_matches_pruner(
     schema_version: str,
     pruner_hash: str,
     prompt_hash: Optional[str] = None,
+    ui_format: Optional[str] = T3A_GXML_UI_FORMAT,
 ) -> bool:
     if not shard_path.is_file():
         return False
@@ -3103,6 +3453,8 @@ def _rendered_gxml_shard_matches_pruner(
                     continue
                 obj = json.loads(s)
                 meta = (obj.get("sft") or {}).get("metadata") or {}
+                if ui_format is not None and meta.get("ui_format") != ui_format:
+                    return False
                 if meta.get("schema_version") != schema_version:
                     return False
                 if meta.get("pruner_hash") != pruner_hash:
@@ -3123,26 +3475,32 @@ def fetch_android_control_gxml_shard(
     max_episodes: int = 0,
     force: bool = False,
     heldout_pkgs: Optional[Set[str]] = None,
+    ui_format: str = T3A_GXML_UI_FORMAT,
 ) -> Path:
     """
-    Builds one Grouped-XML vNext AndroidControl shard:
-      1. If rendered `ac_gxml_XX.jsonl` exists AND matches current `(schema_version, pruner_hash, prompt_hash)`, reuse it.
-      2. Else if local IR `ac_ir_XX.jsonl.gz` exists, re-render offline with zero GCS download.
+    Builds one Grouped-XML vNext AndroidControl shard (`t3a_gxml_v2` default):
+      1. If rendered `ac_gxml_XX.jsonl` exists AND matches `(ui_format, schema_version, pruner_hash, prompt_hash)`, reuse it.
+      2. Else if local IR `ac_ir_XX.jsonl.gz` exists, re-render 100% offline with zero GCS download.
       3. Else stream GCS TFRecord once, persist `ac_ir_XX.jsonl.gz`, and write rendered `ac_gxml_XX.jsonl`.
     """
     out_path = shard_dir / f"ac_gxml_{shard_id:02d}.jsonl"
     ir_path = raw_ir_dir / f"ac_ir_{shard_id:02d}.jsonl.gz"
     cur_schema = get_gxml_schema_version()
     cur_hash = compute_pruner_hash()
-    cur_prompt_hash = get_prompt_hash()
+    cur_prompt_hash = get_t3a_prompt_hash() if ui_format == T3A_GXML_UI_FORMAT else get_prompt_hash()
 
-    if (not force) and _rendered_gxml_shard_matches_pruner(out_path, cur_schema, cur_hash, cur_prompt_hash):
+    if (not force) and _rendered_gxml_shard_matches_pruner(
+        out_path, cur_schema, cur_hash, cur_prompt_hash, ui_format=ui_format
+    ):
         return out_path
 
     if (not force) and ir_path.is_file():
-        rows = render_gxml_items_from_ir_shard(ir_path)
+        rows = render_gxml_items_from_ir_shard(ir_path, ui_format=ui_format)
         _atomic_write_jsonl(out_path, rows)
-        print(f"[ac_gxml shard {shard_id:02d}] re-rendered {len(rows)} items offline from {ir_path.name}", flush=True)
+        print(
+            f"[ac_gxml shard {shard_id:02d}] re-rendered {len(rows)} items offline ({ui_format}) from {ir_path.name}",
+            flush=True,
+        )
         return out_path
 
     url = AC_URL_TEMPLATE.format(shard=shard_id)
@@ -3170,6 +3528,7 @@ def fetch_android_control_gxml_shard(
                             ep_key,
                             rng,
                             heldout_pkgs=heldout_pkgs,
+                            ui_format=ui_format,
                         )
                     except Exception as ep_err:
                         print(f"[ac_gxml shard {shard_id:02d}] skip malformed {ep_key}: {ep_err}", flush=True)
@@ -3470,8 +3829,9 @@ def _normalize_record_for_miles(rec: Dict[str, Any], is_sft: bool) -> Dict[str, 
     if isinstance(msgs, list):
         out[msg_key] = msgs
 
-    # Populate geometric `acceptable_alts` on all T3A click / long_press RL records (including reused shards)
-    if not is_sft and meta.get("task_type") == "android_t3a":
+    # Populate geometric `acceptable_alts` on legacy T3A click / long_press RL records (including reused v2 shards);
+    # `t3a_gxml_v2` records already compute geometric alts directly from `pruned.elements` during rendering.
+    if not is_sft and meta.get("task_type") == "android_t3a" and meta.get("ui_format") != T3A_GXML_UI_FORMAT:
         lbl = out.get("label") if isinstance(out.get("label"), dict) else {}
         act = str(lbl.get("action_type") or "").strip().lower()
         if act in ("click", "long_press") and lbl.get("index") is not None and "acceptable_alts" not in meta:
@@ -3486,10 +3846,13 @@ def _normalize_record_for_miles(rec: Dict[str, Any], is_sft: bool) -> Dict[str, 
             meta["acceptable_alts"] = raw_alts
 
     # Stamp schema_version / pruner_hash / prompt_hash on android_gxml records & strip top-level tools
-    if meta.get("task_type") in ("android_gxml", "commander_xml"):
+    if meta.get("bucket") == "android_gxml" or meta.get("task_type") in ("android_gxml", "commander_xml"):
         meta.setdefault("schema_version", get_gxml_schema_version())
         meta.setdefault("pruner_hash", compute_pruner_hash())
-        meta.setdefault("prompt_hash", get_prompt_hash())
+        if meta.get("ui_format") == T3A_GXML_UI_FORMAT:
+            meta.setdefault("prompt_hash", get_t3a_prompt_hash())
+        else:
+            meta.setdefault("prompt_hash", get_prompt_hash())
         meta["tools"] = None
         out.pop("tools", None)
 
@@ -3777,9 +4140,15 @@ def assemble_miles_global_datasets(
     Supports both `miles_global_v3` (`android_gxml` Grouped-XML vNext) and legacy `miles_global_v2` (`android_t3a`).
     """
     has_gxml = any(str(it.get("bucket") or "") == "android_gxml" for it in all_items)
+    has_t3a_gxml = any(
+        str(((it.get("sft") or {}).get("metadata") or {}).get("ui_format") or "") == T3A_GXML_UI_FORMAT
+        for it in all_items
+        if str(it.get("bucket") or "") == "android_gxml"
+    )
     if gui_format is None:
-        gui_format = "grouped_xml" if has_gxml else "t3a"
-    gui_bucket = "android_gxml" if gui_format == "grouped_xml" else "android_t3a"
+        gui_format = (T3A_GXML_UI_FORMAT if has_t3a_gxml else "grouped_xml") if has_gxml else "t3a"
+    gui_bucket = "android_gxml" if gui_format in (T3A_GXML_UI_FORMAT, "grouped_xml") else "android_t3a"
+    is_t3a_gxml_v2 = (gui_bucket == "android_gxml") and (gui_format == T3A_GXML_UI_FORMAT or has_t3a_gxml)
     if dataset_version is None:
         dataset_version = "miles_global_v3" if gui_bucket == "android_gxml" else "miles_global_v2"
 
@@ -3849,8 +4218,8 @@ def assemble_miles_global_datasets(
     raw_by_bucket["tool_call"] = _balance_bucket1_call_vs_align(raw_by_bucket["tool_call"], call_share=0.68, rng=rng)
 
     # Enforce Bucket 3 internal composition:
-    #   - android_t3a:  ~92% real actions / <=2% infeasible (~1.9% target) / ~6% summary
-    #   - android_gxml: ~98.1% real actions (incl. terminate(done)) / <=2% infeasible (~1.9% target)
+    #   - android_t3a & t3a_gxml_v2: ~92% real actions / <=2% infeasible (~1.9% target) / ~6% summary
+    #   - legacy v1compat android_gxml: ~98.1% real actions (incl. terminate(done)) / <=2% infeasible (~1.9% target)
     if gui_bucket == "android_t3a":
         b3_real = [x for x in raw_by_bucket["android_t3a"] if x["subtype"] not in ("t3a_infeasible", "t3a_summary")]
         b3_inf = [x for x in raw_by_bucket["android_t3a"] if x["subtype"] == "t3a_infeasible"]
@@ -3865,16 +4234,24 @@ def assemble_miles_global_datasets(
             b3_inf = _stratified_sample_items(b3_inf, max_inf, rng) if len(b3_inf) > max_inf else b3_inf
             raw_by_bucket["android_t3a"] = b3_real + b3_inf + b3_sum
     else:
-        b3_real = [x for x in raw_by_bucket["android_gxml"] if x["subtype"] != "gxml_infeasible"]
-        b3_inf = [x for x in raw_by_bucket["android_gxml"] if x["subtype"] == "gxml_infeasible"]
+        b3_inf = [x for x in raw_by_bucket["android_gxml"] if x["subtype"] in ("t3a_infeasible", "gxml_infeasible")]
+        b3_sum = [x for x in raw_by_bucket["android_gxml"] if x["subtype"] in ("t3a_summary", "gxml_summary")]
+        b3_real = [
+            x
+            for x in raw_by_bucket["android_gxml"]
+            if x["subtype"] not in ("t3a_infeasible", "gxml_infeasible", "t3a_summary", "gxml_summary")
+        ]
         if b3_real:
-            non_inf_n = len(b3_real)
+            if b3_sum:
+                max_sum = int(round(len(b3_real) * (0.06 / 0.92)))
+                b3_sum = _stratified_sample_items(b3_sum, max_sum, rng) if len(b3_sum) > max_sum else b3_sum
+            non_inf_n = len(b3_real) + len(b3_sum)
             # Keep infeasible strictly <= 2.0% of the android_gxml bucket (target ~1.9%)
             max_inf = int(non_inf_n * (0.019 / 0.981))
             if b3_inf and max_inf == 0 and non_inf_n >= 50:
                 max_inf = 1
             b3_inf = _stratified_sample_items(b3_inf, max_inf, rng) if len(b3_inf) > max_inf else b3_inf
-            raw_by_bucket["android_gxml"] = b3_real + b3_inf
+            raw_by_bucket["android_gxml"] = b3_real + b3_inf + b3_sum
 
     # --- 1. SFT Assembly (1 SFT row per item) ---
     sft_avail = {k: len(v) for k, v in raw_by_bucket.items()}
@@ -4086,17 +4463,31 @@ def assemble_miles_global_datasets(
         and any(STALE_T3A_WAIT_MARKER in str(m.get("content") or "") for m in (r.get("prompt") or []) if isinstance(m, dict))
     )
 
-    # Grouped-XML vNext (`android_gxml`) infeasible %, alts coverage & compression stats
+    # Grouped-XML vNext (`android_gxml`, both `t3a_gxml_v2` & legacy `v1compat`) infeasible %, summary %, alts & compression stats
     gxml_sft = [r for r in sft_train if (r.get("metadata") or {}).get("bucket") == "android_gxml"]
-    gxml_sft_inf = sum(1 for r in gxml_sft if (r.get("metadata") or {}).get("subtype") == "gxml_infeasible")
+    gxml_sft_inf = sum(
+        1 for r in gxml_sft if (r.get("metadata") or {}).get("subtype") in ("t3a_infeasible", "gxml_infeasible")
+    )
+    gxml_sft_sum = sum(
+        1 for r in gxml_sft if (r.get("metadata") or {}).get("subtype") in ("t3a_summary", "gxml_summary")
+    )
     gxml_infeasible_pct = round(100.0 * gxml_sft_inf / len(gxml_sft), 2) if gxml_sft else 0.0
+    gxml_summary_pct = round(100.0 * gxml_sft_sum / len(gxml_sft), 2) if gxml_sft else 0.0
 
     gxml_rl = [r for r in rl_train if (r.get("metadata") or {}).get("bucket") == "android_gxml"]
-    gxml_rl_inf = sum(1 for r in gxml_rl if (r.get("metadata") or {}).get("subtype") == "gxml_infeasible")
+    gxml_rl_inf = sum(
+        1 for r in gxml_rl if (r.get("metadata") or {}).get("subtype") in ("t3a_infeasible", "gxml_infeasible")
+    )
+    gxml_rl_sum = sum(
+        1 for r in gxml_rl if (r.get("metadata") or {}).get("subtype") in ("t3a_summary", "gxml_summary")
+    )
     gxml_infeasible_pct_rl = round(100.0 * gxml_rl_inf / len(gxml_rl), 2) if gxml_rl else 0.0
+    gxml_summary_pct_rl = round(100.0 * gxml_rl_sum / len(gxml_rl), 2) if gxml_rl else 0.0
 
     gxml_rl_clicks = [
-        r for r in gxml_rl if (r.get("metadata") or {}).get("subtype") in ("gxml_click_id", "gxml_long_press")
+        r
+        for r in gxml_rl
+        if (r.get("metadata") or {}).get("subtype") in ("t3a_click", "t3a_long_press", "gxml_click_id", "gxml_long_press")
     ]
     gxml_rl_clicks_with_alts = sum(
         1
@@ -4110,17 +4501,21 @@ def assemble_miles_global_datasets(
 
     gxml_inf_goals: Set[str] = set()
     for r in (sft_train + sft_val):
-        if (r.get("metadata") or {}).get("subtype") == "gxml_infeasible":
+        rm = r.get("metadata") or {}
+        if rm.get("bucket") == "android_gxml" and rm.get("subtype") in ("t3a_infeasible", "gxml_infeasible"):
             for m in (r.get("messages") or []):
                 if isinstance(m, dict) and m.get("role") == "user":
-                    g = _extract_gxml_goal_from_prompt(str(m.get("content") or ""))
+                    u_c = str(m.get("content") or "")
+                    g = _extract_t3a_goal_from_prompt(u_c) or _extract_gxml_goal_from_prompt(u_c)
                     if g:
                         gxml_inf_goals.add(g)
     for r in (rl_train + rl_val):
-        if (r.get("metadata") or {}).get("subtype") == "gxml_infeasible":
+        rm = r.get("metadata") or {}
+        if rm.get("bucket") == "android_gxml" and rm.get("subtype") in ("t3a_infeasible", "gxml_infeasible"):
             for m in (r.get("prompt") or []):
                 if isinstance(m, dict) and m.get("role") == "user":
-                    g = _extract_gxml_goal_from_prompt(str(m.get("content") or ""))
+                    u_c = str(m.get("content") or "")
+                    g = _extract_t3a_goal_from_prompt(u_c) or _extract_gxml_goal_from_prompt(u_c)
                     if g:
                         gxml_inf_goals.add(g)
 
@@ -4152,10 +4547,12 @@ def assemble_miles_global_datasets(
 
     gxml_schema_ver = get_gxml_schema_version()
     gxml_pruner_hash = compute_pruner_hash()
-    gxml_prompt_hash = get_prompt_hash()
+    gxml_prompt_hash = get_t3a_prompt_hash() if is_t3a_gxml_v2 else get_prompt_hash()
+    ui_format_val = T3A_GXML_UI_FORMAT if is_t3a_gxml_v2 else ("v1compat_gxml_v2" if gui_bucket == "android_gxml" else "t3a_full")
 
     health_metrics = {
         "gui_format": gui_format,
+        "ui_format": ui_format_val,
         "gui_bucket": gui_bucket,
         "schema_version": gxml_schema_ver if gui_bucket == "android_gxml" else "miles_global_v2",
         "pruner_hash": gxml_pruner_hash if gui_bucket == "android_gxml" else None,
@@ -4176,6 +4573,8 @@ def assemble_miles_global_datasets(
         "gxml_infeasible_pct": gxml_infeasible_pct,
         "gxml_infeasible_pct_rl": gxml_infeasible_pct_rl,
         "gxml_infeasible_unique_goals": len(gxml_inf_goals),
+        "gxml_summary_pct": gxml_summary_pct,
+        "gxml_summary_pct_rl": gxml_summary_pct_rl,
         "gxml_click_alts_coverage_pct": gxml_click_alts_coverage_pct,
         "gui_prompt_char_stats": _numeric_stats(gui_prompt_chars),
         "gui_est_tok_stats": _numeric_stats(gui_est_toks),
@@ -4193,6 +4592,7 @@ def assemble_miles_global_datasets(
     audit = {
         "dataset_version": dataset_version,
         "gui_format": gui_format,
+        "ui_format": ui_format_val,
         "schema_version": gxml_schema_ver if gui_bucket == "android_gxml" else "miles_global_v2",
         "pruner_hash": gxml_pruner_hash if gui_bucket == "android_gxml" else None,
         "prompt_hash": gxml_prompt_hash if gui_bucket == "android_gxml" else None,
@@ -4235,6 +4635,7 @@ def assemble_miles_global_datasets(
     manifest: Dict[str, Any] = {
         "dataset_version": dataset_version,
         "gui_format": gui_format,
+        "ui_format": ui_format_val,
         "schema_version": gxml_schema_ver if gui_bucket == "android_gxml" else "miles_global_v2",
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": _get_git_commit(),
@@ -4282,9 +4683,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument(
         "--gui-format",
-        choices=("grouped_xml", "t3a"),
+        choices=("t3a_gxml_v2", "grouped_xml", "t3a"),
         default=None,
-        help="Bucket 3 GUI format (defaults to grouped_xml for v3, t3a for v2)",
+        help="Bucket 3 GUI format (defaults to t3a_gxml_v2 for v3, t3a for v2; grouped_xml = legacy v1compat)",
     )
     ap.add_argument(
         "--out-dir",
@@ -4332,8 +4733,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--force", action="store_true", help="Force re-fetch ignoring cached shards")
     args = ap.parse_args(argv)
 
-    gui_format = args.gui_format or ("grouped_xml" if args.version == "v3" else "t3a")
-    gui_bucket = "android_gxml" if gui_format == "grouped_xml" else "android_t3a"
+    gui_format = args.gui_format or (T3A_GXML_UI_FORMAT if args.version == "v3" else "t3a")
+    gui_bucket = "android_gxml" if gui_format in (T3A_GXML_UI_FORMAT, "grouped_xml") else "android_t3a"
     dataset_version = f"miles_global_{args.version}"
     out_dir: Path = args.out_dir or (DEFAULT_OUT_DIR_V3 if args.version == "v3" else DEFAULT_OUT_DIR_V2)
 
@@ -4355,10 +4756,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t0 = time.time()
     guards = load_global_leak_guards()
     heldout_pkgs = _load_heldout_pkgs()
+    eff_init_prompt_hash = get_t3a_prompt_hash() if gui_format == T3A_GXML_UI_FORMAT else get_prompt_hash()
     print(
         f"[init] version={dataset_version} gui_format={gui_format} out_dir={out_dir} "
         f"schema={get_gxml_schema_version()} pruner_hash={compute_pruner_hash()} "
-        f"prompt_hash={get_prompt_hash()} "
+        f"prompt_hash={eff_init_prompt_hash} "
         f"heldout_pkgs={len(heldout_pkgs)} reuse_dirs={[str(d) for d in reuse_dirs]}",
         flush=True,
     )
@@ -4442,11 +4844,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     ac_ids = parse_shard_spec(args.ac_shards)
     if ac_ids:
-        if gui_format == "grouped_xml":
+        if gui_format in (T3A_GXML_UI_FORMAT, "grouped_xml"):
+            shard_ui_format = T3A_GXML_UI_FORMAT if gui_format == T3A_GXML_UI_FORMAT else "v1compat_gxml_v2"
             args.raw_ir_dir.mkdir(parents=True, exist_ok=True)
             print(
                 f"[ac_gxml] building {len(ac_ids)} shards ({ac_ids[0]:02d}..{ac_ids[-1]:02d}) "
-                f"with {args.ac_workers} workers (raw_ir_dir={args.raw_ir_dir}) ...",
+                f"with {args.ac_workers} workers (ui_format={shard_ui_format}, raw_ir_dir={args.raw_ir_dir}) ...",
                 flush=True,
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.ac_workers)) as pool:
@@ -4459,6 +4862,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         max_episodes=args.ac_max_episodes_per_shard,
                         force=args.force,
                         heldout_pkgs=heldout_pkgs,
+                        ui_format=shard_ui_format,
                     ): sid
                     for sid in ac_ids
                 }
@@ -4510,15 +4914,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "multi_turn": args.ratio_mt,
         gui_bucket: ratio_gui,
     }
+    def _rel_path_str(p: Path) -> str:
+        try:
+            return str(p.resolve().relative_to(REPO.resolve()))
+        except ValueError:
+            return str(p)
+
     cli_args_dict: Dict[str, Any] = {}
     for k, v in vars(args).items():
         if isinstance(v, Path):
-            cli_args_dict[k] = str(v)
+            cli_args_dict[k] = _rel_path_str(v)
         elif isinstance(v, list):
-            cli_args_dict[k] = [str(x) if isinstance(x, Path) else x for x in v]
+            cli_args_dict[k] = [_rel_path_str(x) if isinstance(x, Path) else x for x in v]
         else:
             cli_args_dict[k] = v
-    cli_args_dict["resolved_out_dir"] = str(out_dir)
+    cli_args_dict["resolved_out_dir"] = _rel_path_str(out_dir)
     cli_args_dict["resolved_gui_format"] = gui_format
 
     audit = assemble_miles_global_datasets(

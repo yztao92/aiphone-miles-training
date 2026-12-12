@@ -112,7 +112,7 @@ gui_buckets = sorted({s.metadata.get("bucket") for s in gui_samples})
 print(f"[preflight] tool_injection_ok={has_tool_prompt} gui_no_tool_header_ok={gui_clean} gui_buckets={gui_buckets} gui_n={len(gui_samples)}")
 assert has_tool_prompt and gui_clean and len(gui_samples) > 0
 
-# Verify Miles load_function resolves model_training.miles_reward.reward_func cleanly for tool_call AND android_gxml
+# Verify Miles load_function resolves model_training.miles_reward.reward_func cleanly for tool_call AND t3a_gxml_v2
 rm_fn = load_function("model_training.miles_reward.reward_func")
 s_test = SimpleNamespace(
     response="<|tool_call_start|>[ping(host='1.1.1.1')]<|tool_call_end|>",
@@ -123,20 +123,34 @@ sc = asyncio.run(rm_fn(None, s_test))
 print(f"[preflight] miles load_function + LFM2.5 tool-call reward score={sc}")
 assert sc == 1.0
 
-s_gxml = SimpleNamespace(
-    response='{"action":"click_id","id":2,"label":"Search"}',
-    label={"action": "click_id", "id": 1, "label": "Search", "acceptable_alt_ids": [2]},
-    metadata={"task_type": "android_gxml", "valid_ids": [1, 2], "id_labels": {"1": "Search", "2": "Search"}, "must_not_complete": True},
+s_t3a_gxml = SimpleNamespace(
+    response='Reason: Tap the Search wrapper.\nAction: {"action_type":"click","index":1}',
+    label={"action_type": "click", "index": 0, "acceptable_alts": [{"action_type": "click", "index": 1}]},
+    metadata={
+        "task_type": "android_t3a",
+        "bucket": "android_gxml",
+        "ui_format": "t3a_gxml_v2",
+        "valid_indices": [0, 1],
+        "index_labels": {"0": "Search", "1": "Search"},
+        "acceptable_alts": [{"action_type": "click", "index": 1}],
+        "must_not_complete": True,
+    },
 )
-sc_gxml = asyncio.run(rm_fn(None, s_gxml))
-s_gxml_bad = SimpleNamespace(
-    response='{"action":"terminate","status":"done"}',
-    label={"action": "click_id", "id": 1, "label": "Search"},
-    metadata={"task_type": "android_gxml", "valid_ids": [1, 2], "must_not_complete": True},
+sc_t3a_alt = asyncio.run(rm_fn(None, s_t3a_gxml))
+s_t3a_oob = SimpleNamespace(
+    response='Reason: Tap out-of-range element.\nAction: {"action_type":"click","index":2}',
+    label={"action_type": "click", "index": 0},
+    metadata={"task_type": "android_t3a", "ui_format": "t3a_gxml_v2", "valid_indices": [0, 1], "must_not_complete": True},
 )
-sc_gxml_bad = asyncio.run(rm_fn(None, s_gxml_bad))
-print(f"[preflight] android_gxml reward alt_score={sc_gxml} premature_terminate_score={sc_gxml_bad}")
-assert sc_gxml == 1.0 and sc_gxml_bad == -1.0
+sc_t3a_oob = asyncio.run(rm_fn(None, s_t3a_oob))
+s_t3a_bad = SimpleNamespace(
+    response='Reason: Done.\nAction: {"action_type":"status","goal_status":"complete"}',
+    label={"action_type": "click", "index": 0},
+    metadata={"task_type": "android_t3a", "ui_format": "t3a_gxml_v2", "valid_indices": [0, 1], "must_not_complete": True},
+)
+sc_t3a_bad = asyncio.run(rm_fn(None, s_t3a_bad))
+print(f"[preflight] t3a_gxml_v2 reward alt_score={sc_t3a_alt} oob_score={sc_t3a_oob} premature_complete_score={sc_t3a_bad}")
+assert sc_t3a_alt == 1.0 and sc_t3a_oob == -0.75 and sc_t3a_bad == -1.0
 print("[preflight] ALL PREFLIGHT CHECKS PASSED!")
 PYEOF
 
