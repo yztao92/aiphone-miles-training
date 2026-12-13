@@ -82,22 +82,22 @@ LFM2_LINEAR_CANDIDATES: Tuple[str, ...] = (
 PRESETS: Dict[str, Dict[str, Any]] = {
     "h100_24b": {
         "model_id": "LiquidAI/LFM2-24B-A2B",
-        "lora_r": 32,
-        "lora_alpha": 64,
+        "lora_r": 64,
+        "lora_alpha": 128,
         "lora_dropout": 0.05,
         "sft_max_seq_len": 10240,
         "sft_epochs": 1.0,
         "sft_lr": 1.0e-4,
         "sft_grad_accum": 32,
         "sft_eval_samples": 256,
-        "sft_save_every": 200,
+        "sft_save_every": 300,
         "dpo_max_seq_len": 8192,
         "dpo_epochs": 1.0,
         "dpo_lr": 2.0e-5,
         "dpo_beta": 0.10,
         "dpo_sft_anchor": 0.05,
         "dpo_grad_accum": 16,
-        "dpo_save_every": 150,
+        "dpo_save_every": 200,
         "grpo_max_prompt_len": 6144,
         "grpo_max_new_tokens": 384,
         "grpo_max_samples": 3200,
@@ -108,8 +108,8 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "grpo_eps_clip": 0.20,
         "grpo_eps_clip_high": 0.28,
         "grpo_temperature": 0.80,
-        "grpo_eval_every": 50,
-        "grpo_save_every": 50,
+        "grpo_eval_every": 40,
+        "grpo_save_every": 40,
     },
     "a100_8b": {
         "model_id": "LiquidAI/LFM2-8B-A1B",
@@ -1175,81 +1175,80 @@ def run_stage_grpo(
                 "[GRPO] step %d/%d | mean_r=%.3f | active_groups=0/%d (zero variance, skipped) | %.1fs",
                 step, total_steps, mean_rollout_r, P, time.time() - t_step,
             )
-            continue
-
-        # 2) Compute old_logprobs & optional ref_logprobs without grad
-        model.config.use_cache = False
-        with torch.no_grad():
-            for r_item in rollouts:
-                seq_t = torch.tensor([r_item["seq"]], dtype=torch.long, device=device)
-                r_item["old_lp"] = completion_token_logprobs(model, seq_t, r_item["prompt_len"]).detach()
-
-            if args.grpo_kl_coef > 0.0 and ref_lora_snap:
-                cur_snap = snapshot_trainable_params(model)
-                load_trainable_params(model, ref_lora_snap)
+        else:
+            # 2) Compute old_logprobs & optional ref_logprobs without grad
+            model.config.use_cache = False
+            with torch.no_grad():
                 for r_item in rollouts:
                     seq_t = torch.tensor([r_item["seq"]], dtype=torch.long, device=device)
-                    r_item["ref_lp"] = completion_token_logprobs(model, seq_t, r_item["prompt_len"]).detach()
-                load_trainable_params(model, cur_snap)
+                    r_item["old_lp"] = completion_token_logprobs(model, seq_t, r_item["prompt_len"]).detach()
 
-        # 3) Clipped GRPO policy gradient update (1 sequence per micro-backward -> constant low VRAM)
-        model.train()
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        model.enable_input_require_grads()
-        optimizer.zero_grad(set_to_none=True)
+                if args.grpo_kl_coef > 0.0 and ref_lora_snap:
+                    cur_snap = snapshot_trainable_params(model)
+                    load_trainable_params(model, ref_lora_snap)
+                    for r_item in rollouts:
+                        seq_t = torch.tensor([r_item["seq"]], dtype=torch.long, device=device)
+                        r_item["ref_lp"] = completion_token_logprobs(model, seq_t, r_item["prompt_len"]).detach()
+                    load_trainable_params(model, cur_snap)
 
-        total_pg_loss = 0.0
-        total_kl = 0.0
-        inv_n = 1.0 / float(len(rollouts))
+            # 3) Clipped GRPO policy gradient update (1 sequence per micro-backward -> constant low VRAM)
+            model.train()
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            model.enable_input_require_grads()
+            optimizer.zero_grad(set_to_none=True)
 
-        for r_item in rollouts:
-            seq_t = torch.tensor([r_item["seq"]], dtype=torch.long, device=device)
-            new_lp = completion_token_logprobs(model, seq_t, r_item["prompt_len"])
-            old_lp = r_item["old_lp"]
-            adv = float(r_item["adv"])
+            total_pg_loss = 0.0
+            total_kl = 0.0
+            inv_n = 1.0 / float(len(rollouts))
 
-            log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0)
-            ratio = torch.exp(log_ratio)
-            clipped_ratio = torch.clamp(ratio, 1.0 - args.grpo_eps_clip, 1.0 + args.grpo_eps_clip_high)
-            surr1 = ratio * adv
-            surr2 = clipped_ratio * adv
-            pg_loss = -torch.minimum(surr1, surr2).mean()
+            for r_item in rollouts:
+                seq_t = torch.tensor([r_item["seq"]], dtype=torch.long, device=device)
+                new_lp = completion_token_logprobs(model, seq_t, r_item["prompt_len"])
+                old_lp = r_item["old_lp"]
+                adv = float(r_item["adv"])
 
-            loss = pg_loss
-            if args.grpo_kl_coef > 0.0 and "ref_lp" in r_item:
-                ref_lp = r_item["ref_lp"]
-                # Unbiased Schulman k3 KL estimator: exp(ref - new) - (ref - new) - 1 >= 0
-                delta = (ref_lp - new_lp).clamp(-20.0, 20.0)
-                kl = (torch.exp(delta) - delta - 1.0).mean()
-                loss = loss + args.grpo_kl_coef * kl
-                total_kl += float(kl.item()) * inv_n
+                log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0)
+                ratio = torch.exp(log_ratio)
+                clipped_ratio = torch.clamp(ratio, 1.0 - args.grpo_eps_clip, 1.0 + args.grpo_eps_clip_high)
+                surr1 = ratio * adv
+                surr2 = clipped_ratio * adv
+                pg_loss = -torch.minimum(surr1, surr2).mean()
 
-            (loss * inv_n).backward()
-            total_pg_loss += float(pg_loss.item()) * inv_n
+                loss = pg_loss
+                if args.grpo_kl_coef > 0.0 and "ref_lp" in r_item:
+                    ref_lp = r_item["ref_lp"]
+                    # Unbiased Schulman k3 KL estimator: exp(ref - new) - (ref - new) - 1 >= 0
+                    delta = (ref_lp - new_lp).clamp(-20.0, 20.0)
+                    kl = (torch.exp(delta) - delta - 1.0).mean()
+                    loss = loss + args.grpo_kl_coef * kl
+                    total_kl += float(kl.item()) * inv_n
 
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0).item())
-        optimizer.step()
-        dt = time.time() - t_step
+                (loss * inv_n).backward()
+                total_pg_loss += float(pg_loss.item()) * inv_n
 
-        if step == 1 or step % max(1, min(args.log_every, 10)) == 0 or step == total_steps:
-            elapsed = time.time() - t_start
-            eta_m = (elapsed / step) * (total_steps - step) / 60.0
-            LOG.info(
-                "[GRPO] step %d/%d | raw_r=%.3f | active=%d/%d | pg=%.4f | kl=%.4f | gnorm=%.2f | %.1fs/step | ETA %.1fm | %s",
-                step, total_steps, mean_rollout_r, active_groups, P, total_pg_loss, total_kl, grad_norm, dt, eta_m, gpu_mem_gb(),
-            )
-            append_jsonl(
-                out_dir / "metrics.jsonl",
-                {
-                    "stage": "grpo",
-                    "step": step,
-                    "raw_reward": round(mean_rollout_r, 4),
-                    "active_groups": active_groups,
-                    "pg_loss": round(total_pg_loss, 5),
-                    "kl": round(total_kl, 5),
-                    "grad_norm": round(grad_norm, 3),
-                },
-            )
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0).item())
+            optimizer.step()
+            dt = time.time() - t_step
+
+            if step == 1 or step % max(1, min(args.log_every, 10)) == 0 or step == total_steps:
+                elapsed = time.time() - t_start
+                eta_m = (elapsed / step) * (total_steps - step) / 60.0
+                LOG.info(
+                    "[GRPO] step %d/%d | raw_r=%.3f | active=%d/%d | pg=%.4f | kl=%.4f | gnorm=%.2f | %.1fs/step | ETA %.1fm | %s",
+                    step, total_steps, mean_rollout_r, active_groups, P, total_pg_loss, total_kl, grad_norm, dt, eta_m, gpu_mem_gb(),
+                )
+                append_jsonl(
+                    out_dir / "metrics.jsonl",
+                    {
+                        "stage": "grpo",
+                        "step": step,
+                        "raw_reward": round(mean_rollout_r, 4),
+                        "active_groups": active_groups,
+                        "pg_loss": round(total_pg_loss, 5),
+                        "kl": round(total_kl, 5),
+                        "grad_norm": round(grad_norm, 3),
+                    },
+                )
 
         if (step % args.grpo_eval_every == 0) or (step == total_steps):
             ev = evaluate_grpo_smoke(model, tokenizer, eval_items, args.grpo_max_new_tokens, device)
@@ -1430,6 +1429,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     final_adapter: Optional[Path] = args.init_adapter
     stages = ["sft", "dpo", "grpo"] if args.stage == "all" else [args.stage]
 
+    # Pre-encode a shared stratified greedy eval set so we track true Base -> SFT -> DPO -> GRPO reward lift
+    raw_smoke_eval = load_jsonl(
+        args.data_dir / "rl_smoke_128.jsonl",
+        limit=12 if args.dry_run_smoke else args.grpo_eval_samples,
+    )
+    shared_eval_items = [
+        x for x in (encode_grpo_prompt_row(r, tokenizer, max_prompt_len=args.grpo_max_prompt_len) for r in raw_smoke_eval)
+        if x is not None
+    ]
+    stage_evals: Dict[str, Any] = {}
+    if shared_eval_items and not args.dry_run_smoke:
+        ev0 = evaluate_grpo_smoke(model, tokenizer, shared_eval_items, args.grpo_max_new_tokens, device)
+        stage_evals["base"] = ev0
+        LOG.info("[EVAL] Base greedy reward (n=%d): %s", len(shared_eval_items), ev0)
+        append_jsonl(args.out_dir / "metrics.jsonl", {"stage": "eval_base", **ev0})
+
     for st in stages:
         if st == "sft":
             final_adapter = run_stage_sft(model, tokenizer, args.data_dir, args.out_dir, args.backup_dir, args, device)
@@ -1444,6 +1459,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         kc = k.replace(".default.", ".")
                         if kc in sd:
                             live_sd[k].copy_(sd[kc].to(device=live_sd[k].device, dtype=live_sd[k].dtype))
+            if shared_eval_items and not args.dry_run_smoke:
+                ev_sft = evaluate_grpo_smoke(model, tokenizer, shared_eval_items, args.grpo_max_new_tokens, device)
+                stage_evals["after_sft"] = ev_sft
+                LOG.info("[EVAL] After-SFT greedy reward: %s", ev_sft)
+                append_jsonl(args.out_dir / "metrics.jsonl", {"stage": "eval_after_sft", **ev_sft})
         elif st == "dpo":
             final_adapter = run_stage_dpo(model, tokenizer, args.data_dir, args.out_dir, args.backup_dir, args, device)
             best_sf = final_adapter / "adapter_model.safetensors"
@@ -1456,8 +1476,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         kc = k.replace(".default.", ".")
                         if kc in sd:
                             live_sd[k].copy_(sd[kc].to(device=live_sd[k].device, dtype=live_sd[k].dtype))
+            if shared_eval_items and not args.dry_run_smoke:
+                ev_dpo = evaluate_grpo_smoke(model, tokenizer, shared_eval_items, args.grpo_max_new_tokens, device)
+                stage_evals["after_dpo"] = ev_dpo
+                LOG.info("[EVAL] After-DPO greedy reward: %s", ev_dpo)
+                append_jsonl(args.out_dir / "metrics.jsonl", {"stage": "eval_after_dpo", **ev_dpo})
         elif st == "grpo":
             final_adapter = run_stage_grpo(model, tokenizer, args.data_dir, args.out_dir, args.backup_dir, args, device)
+            if shared_eval_items and not args.dry_run_smoke:
+                ev_grpo = evaluate_grpo_smoke(model, tokenizer, shared_eval_items, args.grpo_max_new_tokens, device)
+                stage_evals["after_grpo"] = ev_grpo
+                LOG.info("[EVAL] After-GRPO greedy reward: %s", ev_grpo)
+                append_jsonl(args.out_dir / "metrics.jsonl", {"stage": "eval_after_grpo", **ev_grpo})
 
     summary = {
         "preset": args.preset,
@@ -1465,6 +1495,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "stages": stages,
         "dry_run_smoke": args.dry_run_smoke,
         "final_adapter": str(final_adapter) if final_adapter else None,
+        "stage_evals": stage_evals,
         "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
