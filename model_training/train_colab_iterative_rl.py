@@ -37,6 +37,7 @@ Sweeps ALL 70,504 `miles_global_v3/rl_train.jsonl` prompts on a single 80GB GPU
 from __future__ import annotations
 
 import argparse
+import array
 import base64
 import collections
 import contextlib
@@ -52,8 +53,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
-
-import numpy as np
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
@@ -202,32 +201,63 @@ def extract_strict_tito_completion(
     return comp_ids, clean_text, sglang_lps
 
 
-def decode_routed_experts_u8(
+def decode_routed_experts_u8_bytes(
     re_b64: str,
     expected_tokens: int,
     num_hidden_layers: int,
     num_dense_layers: int,
     top_k: int,
-) -> np.ndarray:
+) -> bytes:
     """
-    Decodes SGLang's base64 `int32` `routed_experts` payload and slices out ONLY
-    the MoE layers (`num_dense_layers .. num_hidden_layers-1`) as compact `uint8`
-    of shape `[expected_tokens, num_moe_layers, top_k]`.
+    Decodes SGLang's base64 little-endian `int32` `routed_experts` payload and
+    slices out ONLY the MoE layers (`num_dense_layers .. num_hidden_layers-1`)
+    as contiguous `uint8` bytes representing `[expected_tokens, num_moe_layers, top_k]`.
+    Uses numpy when available for C-speed zero-loop slicing, with a pure-stdlib
+    fallback so offline unit tests run with zero third-party dependencies.
     """
-    raw = np.frombuffer(base64.b64decode(re_b64.encode("utf-8")), dtype=np.int32)
+    raw_bytes = base64.b64decode(re_b64.encode("utf-8"))
     num_moe = num_hidden_layers - num_dense_layers
-    if raw.size == expected_tokens * num_hidden_layers * top_k:
-        arr = raw.reshape(expected_tokens, num_hidden_layers, top_k)[:, num_dense_layers:, :]
-    elif raw.size == expected_tokens * num_moe * top_k:
-        arr = raw.reshape(expected_tokens, num_moe, top_k)
-    else:
+    n_ints = len(raw_bytes) // 4
+    if len(raw_bytes) % 4 != 0 or n_ints not in (
+        expected_tokens * num_hidden_layers * top_k,
+        expected_tokens * num_moe * top_k,
+    ):
         raise ValueError(
-            f"Unexpected routed_experts size={raw.size} for T={expected_tokens}, "
+            f"Unexpected routed_experts size={n_ints} ints ({len(raw_bytes)} B) for T={expected_tokens}, "
             f"layers={num_hidden_layers} (moe={num_moe}), top_k={top_k}"
         )
-    if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) > 255):
-        raise ValueError(f"Expert index out of uint8 range: [{arr.min()}, {arr.max()}]")
-    return np.ascontiguousarray(arr, dtype=np.uint8)
+    try:
+        import numpy as np
+
+        raw = np.frombuffer(raw_bytes, dtype=np.int32)
+        if n_ints == expected_tokens * num_hidden_layers * top_k:
+            arr = raw.reshape(expected_tokens, num_hidden_layers, top_k)[:, num_dense_layers:, :]
+        else:
+            arr = raw.reshape(expected_tokens, num_moe, top_k)
+        if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) > 255):
+            raise ValueError(f"Expert index out of uint8 range: [{arr.min()}, {arr.max()}]")
+        return np.ascontiguousarray(arr, dtype=np.uint8).tobytes()
+    except ImportError:
+        ints = array.array("i")
+        ints.frombytes(raw_bytes)
+        if sys.byteorder == "big":
+            ints.byteswap()
+        out = bytearray(expected_tokens * num_moe * top_k)
+        full_layout = n_ints == expected_tokens * num_hidden_layers * top_k
+        stride_l = num_hidden_layers if full_layout else num_moe
+        start_l = num_dense_layers if full_layout else 0
+        pos = 0
+        for t in range(expected_tokens):
+            base_t = t * stride_l * top_k
+            for lyr in range(start_l, stride_l):
+                base_l = base_t + lyr * top_k
+                for k in range(top_k):
+                    v = ints[base_l + k]
+                    if v < 0 or v > 255:
+                        raise ValueError(f"Expert index out of uint8 range: {v}")
+                    out[pos] = v
+                    pos += 1
+        return bytes(out)
 
 
 def build_active_group_records(
@@ -301,14 +331,13 @@ def build_active_group_records(
                         "R3 enabled (`r3_config` set), but SGLang output missing `meta_info['routed_experts']`."
                     )
                 t_re = len(p_ids) + len(c_ids) - 1
-                re_u8 = decode_routed_experts_u8(
+                raw_bytes = decode_routed_experts_u8_bytes(
                     re_b64,
                     expected_tokens=t_re,
                     num_hidden_layers=r3_config["num_hidden_layers"],
                     num_dense_layers=r3_config["num_dense_layers"],
                     top_k=r3_config["top_k"],
                 )
-                raw_bytes = re_u8.tobytes()
                 r3_slab_fh.write(raw_bytes)
                 tr_rec["r3_offset"] = byte_cursor
                 tr_rec["r3_tokens"] = t_re
@@ -839,7 +868,7 @@ def run_mode_rollout(args: argparse.Namespace) -> int:
 
 
 def _load_r3_slice(
-    slab_mm: Optional[np.memmap],
+    slab_mm: Optional[Any],
     tr: Dict[str, Any],
     num_moe_layers: int,
     top_k: int,
@@ -847,6 +876,7 @@ def _load_r3_slice(
 ) -> Optional[Any]:
     if slab_mm is None or "r3_offset" not in tr:
         return None
+    import numpy as np
     import torch
 
     off = int(tr["r3_offset"])
@@ -857,6 +887,7 @@ def _load_r3_slice(
 
 
 def run_mode_train(args: argparse.Namespace) -> int:
+    import numpy as np
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -921,7 +952,7 @@ def run_mode_train(args: argparse.Namespace) -> int:
     )
 
     r3_ctrl: Optional[Lfm2MoeRoutingReplayController] = None
-    slab_mm: Optional[np.memmap] = None
+    slab_mm: Optional[Any] = None
     num_moe_layers = 0
     top_k = 0
     if args.enable_r3:

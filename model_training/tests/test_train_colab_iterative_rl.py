@@ -7,15 +7,14 @@ import base64
 import collections
 import io
 import math
+import struct
 import unittest
-
-import numpy as np
 
 from model_training.train_colab_iterative_rl import (
     build_active_group_records,
     compute_clean_group_advantages,
     compute_grpo_loss_terms,
-    decode_routed_experts_u8,
+    decode_routed_experts_u8_bytes,
     extract_strict_tito_completion,
     partition_rl_rows_stratified,
 )
@@ -122,22 +121,28 @@ class TestTrainColabIterativeRL(unittest.TestCase):
 
     def test_decode_routed_experts_u8_slices_moe_layers_cleanly(self) -> None:
         # Simulate LFM2-24B layout: T=5 tokens, 6 total layers (2 dense + 4 MoE), top_k=4
-        full = np.zeros((5, 6, 4), dtype=np.int32)
+        full_ints = []
+        expected_moe = bytearray()
         for t in range(5):
-            for lyr in range(2, 6):
-                full[t, lyr] = [lyr, (lyr + t) % 64, (lyr + 2 * t) % 64, 63]
-        b64 = base64.b64encode(full.tobytes()).decode("utf-8")
+            for lyr in range(6):
+                if lyr < 2:
+                    vals = [0, 0, 0, 0]
+                else:
+                    vals = [lyr, (lyr + t) % 64, (lyr + 2 * t) % 64, 63]
+                    expected_moe.extend(vals)
+                full_ints.extend(vals)
+        raw_bytes = struct.pack(f"<{len(full_ints)}i", *full_ints)
+        b64 = base64.b64encode(raw_bytes).decode("utf-8")
 
-        u8 = decode_routed_experts_u8(
+        u8 = decode_routed_experts_u8_bytes(
             b64, expected_tokens=5, num_hidden_layers=6, num_dense_layers=2, top_k=4
         )
-        self.assertEqual(u8.dtype, np.uint8)
-        self.assertEqual(u8.shape, (5, 4, 4))
-        np.testing.assert_array_equal(u8, full[:, 2:, :].astype(np.uint8))
+        self.assertEqual(len(u8), 5 * 4 * 4)
+        self.assertEqual(u8, bytes(expected_moe))
 
         # Wrong token length must fail loudly
         with self.assertRaises(ValueError):
-            decode_routed_experts_u8(
+            decode_routed_experts_u8_bytes(
                 b64, expected_tokens=6, num_hidden_layers=6, num_dense_layers=2, top_k=4
             )
 
@@ -156,14 +161,14 @@ class TestTrainColabIterativeRL(unittest.TestCase):
             "metadata": {"task_type": "tool_call", "bucket": "tool_call", "subtype": "single"},
         }
         # prompt_len=4, comp_len=3 -> T_re = 4 + 3 - 1 = 6; 4 total layers (2 dense + 2 MoE), top_k=2
-        re_good = np.full((6, 4, 2), 11, dtype=np.int32)
-        re_bad = np.full((6, 4, 2), 29, dtype=np.int32)
+        re_good_bytes = struct.pack("<48i", *([11] * 48))
+        re_bad_bytes = struct.pack("<48i", *([29] * 48))
         good_out = {
             "text": '<|tool_call_start|>[get_weather(city="Tokyo")]<|tool_call_end|><|im_end|>',
             "output_ids": [20, 21, 7],
             "meta_info": {
                 "output_token_logprobs": [(-0.05, 20, None), (-0.04, 21, None), (-0.01, 7, None)],
-                "routed_experts": base64.b64encode(re_good.tobytes()).decode("utf-8"),
+                "routed_experts": base64.b64encode(re_good_bytes).decode("utf-8"),
             },
         }
         bad_out = {
@@ -171,7 +176,7 @@ class TestTrainColabIterativeRL(unittest.TestCase):
             "output_ids": [30, 31, 7],
             "meta_info": {
                 "output_token_logprobs": [(-0.8, 30, None), (-0.7, 31, None), (-0.02, 7, None)],
-                "routed_experts": base64.b64encode(re_bad.tobytes()).decode("utf-8"),
+                "routed_experts": base64.b64encode(re_bad_bytes).decode("utf-8"),
             },
         }
         slab = io.BytesIO()
@@ -198,10 +203,10 @@ class TestTrainColabIterativeRL(unittest.TestCase):
         raw_buf = slab.getvalue()
         off0, t0 = trajs[0]["r3_offset"], trajs[0]["r3_tokens"]
         off1, t1 = trajs[1]["r3_offset"], trajs[1]["r3_tokens"]
-        arr0 = np.frombuffer(raw_buf[off0 : off0 + t0 * 2 * 2], dtype=np.uint8).reshape(t0, 2, 2)
-        arr1 = np.frombuffer(raw_buf[off1 : off1 + t1 * 2 * 2], dtype=np.uint8).reshape(t1, 2, 2)
-        self.assertTrue(np.all(arr0 == 11))
-        self.assertTrue(np.all(arr1 == 29))
+        slice0 = raw_buf[off0 : off0 + t0 * 2 * 2]
+        slice1 = raw_buf[off1 : off1 + t1 * 2 * 2]
+        self.assertEqual(slice0, bytes([11] * (t0 * 2 * 2)))
+        self.assertEqual(slice1, bytes([29] * (t1 * 2 * 2)))
 
     def test_compute_grpo_loss_terms_dapo_clip_tis_and_k3_kl(self) -> None:
         try:
