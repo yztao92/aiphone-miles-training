@@ -813,7 +813,7 @@ def _run_subprocess(cmd: List[str], phase_label: str, log_file: Path) -> None:
     LOG.info("[orchestrator] >>> Launching %s: %s", phase_label, " ".join(cmd))
     env = os.environ.copy()
     bin_dir = str(Path(cmd[0]).resolve().parent)
-    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["PATH"] = f"{env.get('PATH', '')}:{bin_dir}"
     t0 = time.time()
     proc = subprocess.run(cmd, env=env, check=False)
     dt = time.time() - t0
