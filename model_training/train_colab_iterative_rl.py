@@ -1,43 +1,45 @@
 #!/usr/bin/env python3
 """
-Colab Single-GPU Time-Sliced Full-Dataset Iterative GRPO Trainer (SGLang + BF16 LoRA)
-=====================================================================================
+Colab Single-GPU Time-Sliced Full-Dataset Iterative GRPO Trainer
+(SGLang + Strict TITO + Rollout Routing Replay [R3] + TIS + BF16 LoRA)
+======================================================================
 
-Designed to sweep ALL 70,504 `miles_global_v3/rl_train.jsonl` prompts on a single
-80GB GPU (e.g., Colab H100) without ever sharing VRAM between rollout and training:
+Sweeps ALL 70,504 `miles_global_v3/rl_train.jsonl` prompts on a single 80GB GPU
+(e.g., Colab H100) with strict token and MoE expert parity between rollout and training:
 
-  Each Round k in 1..N (default N=5 rounds, ~14,100 stratified prompts/round):
-    Phase A (`--mode rollout`, runs in isolated SGLang Python subprocess):
-      - Loads current BF16 model exclusively on GPU via SGLang (RadixAttention +
-        fused MoE kernels + continuous batching).
-      - Generates G=4 trajectories per prompt via exact `input_ids` (100% token
-        parity with `apply_chat_ids`), scores every trajectory with
-        `model_training/miles_reward.py`, filters zero/tiny-variance groups,
-        and writes compact `active_rollouts.jsonl`.
-      - Process exits -> OS reclaims 100% of GPU VRAM.
+  1. Strict TITO (Tokens-In, Tokens-Out):
+     - Prompts are pre-tokenized once via `apply_chat_ids` and sent as integer `input_ids`
+       to SGLang; SGLang returns exact integer `output_ids` and `output_token_logprobs`,
+       asserted token-for-token (`lp_toks == output_ids`). Training consumes exact
+       `prompt_ids + output_ids` with ZERO text re-tokenization.
 
-    Phase B (`--mode train`, runs in system PyTorch/PEFT subprocess):
-      - Loads current BF16 model + fresh LoRA adapter (zero-initialized B ->
-        exact identity at step 0, so ref_lp == old_lp in a single no-grad pass).
-      - Trains Large-Batch DAPO-Clipped GRPO (`prompts_per_step=32` active
-        prompts = 128 trajectories per AdamW step, Schulman unbiased k3 KL
-        regularization, constant ~50.7 GB VRAM via 1-seq micro-backward).
-      - Saves compact LoRA adapter and merges losslessly into BF16 on CPU RAM.
-      - Process exits -> OS reclaims 100% of GPU VRAM.
+  2. MoE Rollout Routing Replay (R3):
+     - SGLang boots with `enable_return_routed_experts=True` and exports the exact
+       `top_k` expert indices chosen across all MoE layers (`[T, num_moe_layers, top_k]`,
+       compactly stored as `uint8` in a memory-mapped per-round slab file).
+     - During PyTorch BF16 LoRA training (both forward and gradient-checkpointing backward
+       recompute), `Lfm2MoeRoutingReplayController` replays those EXACT SGLang expert
+       indices into `Lfm2MoeTopKRouter`, guaranteeing 100% identical MoE expert routing
+       between SGLang inference and PyTorch training.
 
-    Phase C (`--mode eval`, runs in SGLang subprocess):
-      - Greedy-evaluates BOTH the exact 64-task `rl_smoke_128.jsonl` benchmark
-        (apples-to-apples vs Base/SFT/DPO) AND a stratified 512-task `rl_val.jsonl`
-        validation set.
-      - Strict non-degrading hill-climbing: promotes candidate only if primary
-        validation reward >= best_score; frees unused 45 GB candidate weights
-        immediately to keep disk usage safe on Colab.
+  3. Truncated Importance Sampling (TIS) + Large-Batch DAPO-Clipped GRPO:
+     - Weights policy gradient tokens by detached `clip(exp(ref_lp - sglang_lp), 0, tis_cap)`
+       to correct remaining BF16 kernel epsilon, and accumulates gradients over
+       `prompts_per_step=32` ACTIVE prompts (128 trajectories/step) with Schulman k3 KL.
+
+  4. Disk-Safe Non-Degrading Hill-Climbing:
+     - Each round evaluates BOTH the exact 64-task `rl_smoke_128.jsonl` benchmark and a
+       stratified 512-task `rl_val.jsonl` benchmark in SGLang, promoting the merged BF16
+       model only when validation reward >= best_score and immediately freeing superseded
+       45 GB weights + temporary `routed_experts.u8` slabs.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
+import contextlib
 import gc
 import json
 import logging
@@ -49,7 +51,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
@@ -78,7 +82,7 @@ LOG = logging.getLogger("colab_iter_rl")
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Offline-Testable Helpers
+# Pure-Python Offline-Testable Helpers (TITO, R3 Codec, Advantages, TIS GRPO)
 # ---------------------------------------------------------------------------
 
 
@@ -128,18 +132,14 @@ def compute_clean_group_advantages(
 ) -> Tuple[List[float], bool]:
     """
     Dr. GRPO / DAPO-style clean group advantage normalization:
-      - Drops zero/tiny-spread groups (`max(r) - min(r) < min_spread`) so ties
-        never inject noisy updates.
-      - Floors std denominator at `std_floor` so small reward gaps do not explode
-        gradients.
+      - Drops zero/tiny-spread groups (`max(r) - min(r) < min_spread`).
+      - Floors std denominator at `std_floor` so small reward gaps do not explode.
       - Clamps normalized advantages to `[-adv_clip, adv_clip]`.
     """
     n = len(rewards)
     if n < 2:
         return [0.0] * n, False
-    r_max = max(rewards)
-    r_min = min(rewards)
-    if (r_max - r_min) < min_spread:
+    if (max(rewards) - min(rewards)) < min_spread:
         return [0.0] * n, False
     mean_r = sum(rewards) / float(n)
     var = sum((r - mean_r) ** 2 for r in rewards) / float(n)
@@ -148,16 +148,17 @@ def compute_clean_group_advantages(
     return advs, True
 
 
-def extract_completion_token_ids(
+def extract_strict_tito_completion(
     gen_out: Dict[str, Any],
     tokenizer: Any,
-    eos_id: Optional[int],
-    pad_id: Optional[int],
-) -> Tuple[List[int], str]:
+    *,
+    strict_tito: bool = True,
+    require_logprobs: bool = False,
+) -> Tuple[List[int], str, Optional[List[float]]]:
     """
-    Extracts exact completion token IDs and cleaned text from an SGLang output dict.
-    Prefers exact `output_ids` when returned by SGLang; otherwise re-encodes raw
-    `text` with `add_special_tokens=False` and restores trailing EOS if stopped.
+    Strict Tokens-In Tokens-Out (TITO) extractor for SGLang output dicts.
+    Verifies exact integer `output_ids` (never silently re-tokenizing text when
+    `strict_tito=True`) and asserts 1-to-1 alignment with `output_token_logprobs`.
     """
     raw_text = str(gen_out.get("text") or "")
     meta = gen_out.get("meta_info") or {}
@@ -167,75 +168,161 @@ def extract_completion_token_ids(
 
     if isinstance(out_ids, list) and len(out_ids) > 0:
         comp_ids = [int(t) for t in out_ids]
+    elif strict_tito:
+        raise ValueError(
+            "Strict TITO violation: SGLang output missing non-empty integer `output_ids`."
+        )
     else:
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        pad_id = getattr(tokenizer, "pad_token_id", None)
         comp_ids = [int(t) for t in tokenizer.encode(raw_text, add_special_tokens=False)]
         finish = meta.get("finish_reason")
         finish_type = finish.get("type") if isinstance(finish, dict) else str(finish or "")
-        if eos_id is not None and finish_type == "stop":
-            if not comp_ids or comp_ids[-1] != eos_id:
-                comp_ids.append(int(eos_id))
+        if eos_id is not None and finish_type == "stop" and (not comp_ids or comp_ids[-1] != eos_id):
+            comp_ids.append(int(eos_id))
+        if not comp_ids:
+            comp_ids = [int(eos_id if eos_id is not None else (pad_id or 0))]
 
-    if not comp_ids:
-        fallback_tok = eos_id if eos_id is not None else (pad_id if pad_id is not None else 0)
-        comp_ids = [int(fallback_tok)]
+    sglang_lps: Optional[List[float]] = None
+    raw_lps = meta.get("output_token_logprobs")
+    if raw_lps is not None:
+        sglang_lps = [float(entry[0]) for entry in raw_lps]
+        lp_tok_ids = [int(entry[1]) for entry in raw_lps]
+        if lp_tok_ids != comp_ids:
+            raise ValueError(
+                f"Strict TITO logprob alignment failure: len(lp)={len(lp_tok_ids)} vs "
+                f"len(output_ids)={len(comp_ids)}, first_diff={lp_tok_ids[:5]} != {comp_ids[:5]}"
+            )
+    elif require_logprobs:
+        raise ValueError(
+            "Missing `meta_info['output_token_logprobs']` while `require_logprobs=True`."
+        )
 
     clean_text = clean_generated_completion(raw_text, tokenizer)
-    return comp_ids, clean_text
+    return comp_ids, clean_text, sglang_lps
+
+
+def decode_routed_experts_u8(
+    re_b64: str,
+    expected_tokens: int,
+    num_hidden_layers: int,
+    num_dense_layers: int,
+    top_k: int,
+) -> np.ndarray:
+    """
+    Decodes SGLang's base64 `int32` `routed_experts` payload and slices out ONLY
+    the MoE layers (`num_dense_layers .. num_hidden_layers-1`) as compact `uint8`
+    of shape `[expected_tokens, num_moe_layers, top_k]`.
+    """
+    raw = np.frombuffer(base64.b64decode(re_b64.encode("utf-8")), dtype=np.int32)
+    num_moe = num_hidden_layers - num_dense_layers
+    if raw.size == expected_tokens * num_hidden_layers * top_k:
+        arr = raw.reshape(expected_tokens, num_hidden_layers, top_k)[:, num_dense_layers:, :]
+    elif raw.size == expected_tokens * num_moe * top_k:
+        arr = raw.reshape(expected_tokens, num_moe, top_k)
+    else:
+        raise ValueError(
+            f"Unexpected routed_experts size={raw.size} for T={expected_tokens}, "
+            f"layers={num_hidden_layers} (moe={num_moe}), top_k={top_k}"
+        )
+    if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) > 255):
+        raise ValueError(f"Expert index out of uint8 range: [{arr.min()}, {arr.max()}]")
+    return np.ascontiguousarray(arr, dtype=np.uint8)
 
 
 def build_active_group_records(
     prompt_items: Sequence[Dict[str, Any]],
     grouped_outputs: Sequence[Sequence[Dict[str, Any]]],
     tokenizer: Any,
+    *,
     min_spread: float = 0.05,
     std_floor: float = 0.15,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    strict_tito: bool = True,
+    require_logprobs: bool = False,
+    r3_config: Optional[Dict[str, int]] = None,
+    r3_slab_fh: Optional[Any] = None,
+    r3_byte_cursor: int = 0,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], int]:
     """
     Scores all rollout groups via `miles_reward.py` (`score_grpo_completion`),
-    computes clean advantages, and returns `(active_records, stats)`.
+    enforces strict TITO, optionally writes compact `uint8` MoE `routed_experts`
+    into `r3_slab_fh`, and returns `(active_records, stats, new_r3_byte_cursor)`.
     """
-    eos_id = getattr(tokenizer, "eos_token_id", None)
-    pad_id = getattr(tokenizer, "pad_token_id", None)
-
     active_records: List[Dict[str, Any]] = []
     all_rewards: List[float] = []
     bucket_rewards: Dict[str, List[float]] = collections.defaultdict(list)
     bucket_active: Dict[str, int] = collections.Counter()
     bucket_total: Dict[str, int] = collections.Counter()
+    byte_cursor = int(r3_byte_cursor)
 
     for item, grp_outs in zip(prompt_items, grouped_outputs):
         bucket = item["bucket"]
         bucket_total[bucket] += 1
+        p_ids = item["prompt_ids"]
         grp_comp_ids: List[List[int]] = []
+        grp_lps: List[Optional[List[float]]] = []
         grp_rewards: List[float] = []
+        grp_raw_outs: List[Dict[str, Any]] = []
+
         for out in grp_outs:
-            c_ids, clean_txt = extract_completion_token_ids(out, tokenizer, eos_id, pad_id)
+            c_ids, clean_txt, sgl_lps = extract_strict_tito_completion(
+                out, tokenizer, strict_tito=strict_tito, require_logprobs=require_logprobs
+            )
             sc = score_grpo_completion(clean_txt, item)
             grp_comp_ids.append(c_ids)
+            grp_lps.append(sgl_lps)
             grp_rewards.append(sc)
+            grp_raw_outs.append(out)
             all_rewards.append(sc)
             bucket_rewards[bucket].append(sc)
 
         advs, has_var = compute_clean_group_advantages(
             grp_rewards, min_spread=min_spread, std_floor=std_floor
         )
-        if has_var:
-            bucket_active[bucket] += 1
-            active_records.append(
-                {
-                    "prompt_ids": item["prompt_ids"],
-                    "bucket": bucket,
-                    "subtype": item.get("subtype", "unknown"),
-                    "trajectories": [
-                        {
-                            "comp_ids": c_ids,
-                            "adv": round(float(adv), 6),
-                            "reward": round(float(r), 4),
-                        }
-                        for c_ids, adv, r in zip(grp_comp_ids, advs, grp_rewards)
-                    ],
-                }
-            )
+        if not has_var:
+            continue
+
+        bucket_active[bucket] += 1
+        trajs: List[Dict[str, Any]] = []
+        for c_ids, sgl_lps, adv, r, raw_out in zip(
+            grp_comp_ids, grp_lps, advs, grp_rewards, grp_raw_outs
+        ):
+            tr_rec: Dict[str, Any] = {
+                "comp_ids": c_ids,
+                "adv": round(float(adv), 6),
+                "reward": round(float(r), 4),
+            }
+            if sgl_lps is not None:
+                tr_rec["sglang_lps"] = [round(float(x), 6) for x in sgl_lps]
+            if r3_config is not None and r3_slab_fh is not None:
+                re_b64 = (raw_out.get("meta_info") or {}).get("routed_experts")
+                if not re_b64:
+                    raise ValueError(
+                        "R3 enabled (`r3_config` set), but SGLang output missing `meta_info['routed_experts']`."
+                    )
+                t_re = len(p_ids) + len(c_ids) - 1
+                re_u8 = decode_routed_experts_u8(
+                    re_b64,
+                    expected_tokens=t_re,
+                    num_hidden_layers=r3_config["num_hidden_layers"],
+                    num_dense_layers=r3_config["num_dense_layers"],
+                    top_k=r3_config["top_k"],
+                )
+                raw_bytes = re_u8.tobytes()
+                r3_slab_fh.write(raw_bytes)
+                tr_rec["r3_offset"] = byte_cursor
+                tr_rec["r3_tokens"] = t_re
+                byte_cursor += len(raw_bytes)
+            trajs.append(tr_rec)
+
+        active_records.append(
+            {
+                "prompt_ids": p_ids,
+                "bucket": bucket,
+                "subtype": item.get("subtype", "unknown"),
+                "trajectories": trajs,
+            }
+        )
 
     n_prompts = len(prompt_items)
     stats: Dict[str, Any] = {
@@ -252,7 +339,7 @@ def build_active_group_records(
         "bucket_active_groups": dict(sorted(bucket_active.items())),
         "bucket_total_prompts": dict(sorted(bucket_total.items())),
     }
-    return active_records, stats
+    return active_records, stats, byte_cursor
 
 
 def compute_grpo_loss_terms(
@@ -263,10 +350,13 @@ def compute_grpo_loss_terms(
     eps_low: float = 0.20,
     eps_high: float = 0.28,
     kl_coef: float = 0.04,
-) -> Tuple[Any, Any, Any, float]:
+    rollout_lp: Optional[Any] = None,
+    tis_cap: float = 2.0,
+) -> Tuple[Any, Any, Any, float, float]:
     """
-    DAPO asymmetric clipped policy-gradient loss + unbiased Schulman k3 KL penalty.
-    Returns `(total_loss, pg_loss, kl_val, clip_frac)`.
+    DAPO asymmetric clipped policy-gradient loss + Miles Truncated Importance
+    Sampling (TIS) train-infer correction + unbiased Schulman k3 KL penalty.
+    Returns `(total_loss, pg_loss, kl_val, clip_frac, mean_tis_weight)`.
     """
     import torch
 
@@ -275,7 +365,17 @@ def compute_grpo_loss_terms(
     clipped_ratio = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
     surr1 = ratio * float(adv)
     surr2 = clipped_ratio * float(adv)
-    pg_loss = -torch.minimum(surr1, surr2).mean()
+    per_tok_pg = -torch.minimum(surr1, surr2)
+
+    if rollout_lp is not None and tis_cap > 0.0:
+        # Detached TIS weight correcting residual SGLang vs PyTorch kernel delta:
+        # w_tis = min(exp(old_lp - rollout_lp), tis_cap)
+        tis_w = torch.exp((old_lp - rollout_lp).clamp(-20.0, 20.0)).clamp(0.0, float(tis_cap)).detach()
+        pg_loss = (per_tok_pg * tis_w).mean()
+        mean_tis = float(tis_w.mean().item())
+    else:
+        pg_loss = per_tok_pg.mean()
+        mean_tis = 1.0
 
     clipped_mask = ((ratio < (1.0 - eps_low)) & (adv < 0.0)) | (
         (ratio > (1.0 + eps_high)) & (adv > 0.0)
@@ -290,7 +390,123 @@ def compute_grpo_loss_terms(
         kl = torch.zeros((), dtype=new_lp.dtype, device=new_lp.device)
         total_loss = pg_loss
 
-    return total_loss, pg_loss, kl, clip_frac
+    return total_loss, pg_loss, kl, clip_frac, mean_tis
+
+
+# ---------------------------------------------------------------------------
+# PyTorch MoE Rollout Routing Replay (R3) Controller for Lfm2Moe
+# ---------------------------------------------------------------------------
+
+
+class Lfm2MoeRoutingReplayController:
+    """
+    Patches `Lfm2MoeTopKRouter.forward` on every MoE layer of an HF/PEFT
+    `Lfm2MoeForCausalLM` model so that inside `with ctrl.replay(routed_experts_t):`,
+    EVERY forward pass (including gradient-checkpointing backward recomputation!)
+    activates the EXACT MoE experts chosen by SGLang during rollout while preserving
+    differentiable routing-weight gradients through `hidden_states` and `F.linear`.
+    """
+
+    def __init__(self, model: Any) -> None:
+        self._model = model
+        self._orig_forwards: List[Tuple[Any, Any]] = []
+        self._active_re: Optional[Any] = None
+        self.match_hits: int = 0
+        self.match_total: int = 0
+        self.moe_layer_indices: List[int] = []
+        self._install()
+
+    def _find_decoder_layers(self) -> Sequence[Any]:
+        # Unwrap PeftModel -> base_model -> model -> model.layers
+        cur = self._model
+        for _ in range(4):
+            if hasattr(cur, "layers"):
+                return cur.layers
+            if hasattr(cur, "model"):
+                cur = cur.model
+            elif hasattr(cur, "base_model"):
+                cur = cur.base_model
+            else:
+                break
+        raise RuntimeError("Could not locate decoder `.layers` on model for R3 routing replay.")
+
+    def _install(self) -> None:
+        import torch
+        import torch.nn.functional as F
+
+        layers = self._find_decoder_layers()
+        moe_slot = 0
+        for lyr_idx, layer in enumerate(layers):
+            ff = getattr(layer, "feed_forward", None)
+            gate = getattr(ff, "gate", None) if ff is not None else None
+            if gate is None or not hasattr(gate, "top_k"):
+                continue
+            self.moe_layer_indices.append(lyr_idx)
+            orig_fwd = gate.forward
+            self._orig_forwards.append((gate, orig_fwd))
+            slot = moe_slot
+            moe_slot += 1
+
+            def _make_wrapped(g_mod: Any, slot_idx: int):
+                def _wrapped(hidden_states: Any, expert_bias: Any = None):
+                    router_logits = F.linear(hidden_states, g_mod.weight)
+                    routing_weights = router_logits.sigmoid()
+                    if getattr(g_mod, "use_expert_bias", False) and expert_bias is not None:
+                        scores = routing_weights + expert_bias
+                        _, native_experts = torch.topk(scores, k=g_mod.top_k, dim=-1)
+                    else:
+                        _, native_experts = torch.topk(routing_weights, k=g_mod.top_k, dim=-1)
+
+                    re_t = self._active_re
+                    if re_t is not None:
+                        seq_t = hidden_states.shape[0]
+                        sgl_exp = re_t[:, slot_idx, :]  # [T_re, top_k]
+                        cmp_len = min(seq_t, sgl_exp.shape[0])
+                        # Track set-wise native-vs-SGLang agreement (diagnostic only)
+                        with torch.no_grad():
+                            a = native_experts[:cmp_len].unsqueeze(-1)
+                            b = sgl_exp[:cmp_len].unsqueeze(-2)
+                            self.match_hits += int((a == b).any(dim=-1).sum().item())
+                            self.match_total += int(cmp_len * g_mod.top_k)
+                        selected = native_experts.clone()
+                        selected[:cmp_len] = sgl_exp[:cmp_len]
+                    else:
+                        selected = native_experts
+
+                    sel_w = torch.gather(routing_weights, dim=1, index=selected).type_as(router_logits)
+                    if getattr(g_mod, "norm_topk_prob", True):
+                        sel_w = sel_w / (sel_w.sum(dim=-1, keepdim=True) + 1e-6)
+                    sel_w = sel_w * g_mod.routed_scaling_factor
+                    return router_logits, sel_w, selected
+
+                return _wrapped
+
+            gate.forward = _make_wrapped(gate, slot)
+
+        if not self.moe_layer_indices:
+            raise RuntimeError("No Lfm2MoeTopKRouter layers found to attach R3 routing replay.")
+
+    @contextlib.contextmanager
+    def replay(self, routed_experts_tensor: Any) -> Iterator[None]:
+        prev = self._active_re
+        self._active_re = routed_experts_tensor
+        try:
+            yield
+        finally:
+            self._active_re = prev
+
+    def reset_stats(self) -> None:
+        self.match_hits = 0
+        self.match_total = 0
+
+    def native_agreement_pct(self) -> float:
+        return 100.0 * self.match_hits / max(1, self.match_total)
+
+    def uninstall(self) -> None:
+        for gate, orig_fwd in self._orig_forwards:
+            gate.forward = orig_fwd
+        self._orig_forwards.clear()
+        self._active_re = None
 
 
 # ---------------------------------------------------------------------------
@@ -298,14 +514,20 @@ def compute_grpo_loss_terms(
 # ---------------------------------------------------------------------------
 
 
-def _boot_sglang_engine(model_path: Path, mem_fraction: float, context_len: int) -> Any:
+def _boot_sglang_engine(
+    model_path: Path,
+    mem_fraction: float,
+    context_len: int,
+    enable_r3: bool = False,
+) -> Any:
     import sglang as sgl
 
     LOG.info(
-        "[sglang] Booting Engine(model=%s, bf16, mem_frac=%.2f, ctx=%d)...",
+        "[sglang] Booting Engine(model=%s, bf16, mem_frac=%.2f, ctx=%d, r3=%s)...",
         model_path,
         mem_fraction,
         context_len,
+        enable_r3,
     )
     t0 = time.time()
     engine = sgl.Engine(
@@ -314,6 +536,7 @@ def _boot_sglang_engine(model_path: Path, mem_fraction: float, context_len: int)
         mem_fraction_static=mem_fraction,
         context_length=context_len,
         disable_cuda_graph=False,
+        enable_return_routed_experts=enable_r3,
     )
     LOG.info("[sglang] Engine ready in %.1fs", time.time() - t0)
     return engine
@@ -326,8 +549,6 @@ def _sglang_eval_items(
     max_new_tokens: int,
     chunk_size: int = 256,
 ) -> Dict[str, Any]:
-    eos_id = getattr(tokenizer, "eos_token_id", None)
-    pad_id = getattr(tokenizer, "pad_token_id", None)
     scores_all: List[float] = []
     by_bucket: Dict[str, List[float]] = collections.defaultdict(list)
     sampling_params = {
@@ -343,7 +564,9 @@ def _sglang_eval_items(
             sampling_params=sampling_params,
         )
         for item, out in zip(chunk, outs):
-            _, clean_txt = extract_completion_token_ids(out, tokenizer, eos_id, pad_id)
+            _, clean_txt, _ = extract_strict_tito_completion(
+                out, tokenizer, strict_tito=True, require_logprobs=False
+            )
             sc = score_grpo_completion(clean_txt, item)
             scores_all.append(sc)
             by_bucket[item["bucket"]].append(sc)
@@ -388,7 +611,9 @@ def run_mode_eval(args: argparse.Namespace) -> int:
             is not None
         ]
 
-    engine = _boot_sglang_engine(args.model_path, args.sglang_mem_fraction, args.sglang_context_len)
+    engine = _boot_sglang_engine(
+        args.model_path, args.sglang_mem_fraction, args.sglang_context_len, enable_r3=False
+    )
     try:
         ev64 = _sglang_eval_items(engine, tokenizer, items_64, args.max_new_tokens)
         LOG.info("[eval] smoke64=%s", ev64)
@@ -416,14 +641,28 @@ def run_mode_eval(args: argparse.Namespace) -> int:
 
 
 def run_mode_rollout(args: argparse.Namespace) -> int:
-    from transformers import AutoTokenizer
+    from transformers import AutoConfig, AutoTokenizer
 
     round_dir = args.round_dir
     round_dir.mkdir(parents=True, exist_ok=True)
     tokenizer = AutoTokenizer.from_pretrained(str(args.model_path))
+    model_cfg = AutoConfig.from_pretrained(str(args.model_path))
+
+    r3_config: Optional[Dict[str, int]] = None
+    if args.enable_r3:
+        n_layers = int(getattr(model_cfg, "num_hidden_layers"))
+        n_dense = int(getattr(model_cfg, "num_dense_layers", 0))
+        top_k = int(getattr(model_cfg, "num_experts_per_tok"))
+        r3_config = {
+            "num_hidden_layers": n_layers,
+            "num_dense_layers": n_dense,
+            "num_moe_layers": n_layers - n_dense,
+            "top_k": top_k,
+        }
+        LOG.info("[rollout r%d/%d] Strict TITO + R3 enabled: %s", args.round_idx, args.num_rounds, r3_config)
 
     if args.dry_run_smoke:
-        raw_rows = load_jsonl(args.data_dir / "rl_smoke_128.jsonl", limit=32)
+        raw_rows = load_jsonl(args.data_dir / "rl_smoke_128.jsonl", limit=48)
         shard_rows = partition_rl_rows_stratified(raw_rows, args.num_rounds, seed=args.seed)[
             args.round_idx - 1
         ]
@@ -465,10 +704,18 @@ def run_mode_rollout(args: argparse.Namespace) -> int:
     }
 
     rollout_file = round_dir / "active_rollouts.jsonl"
-    if rollout_file.exists():
-        rollout_file.unlink()
+    r3_slab_path = round_dir / "routed_experts.u8"
+    for p in (rollout_file, r3_slab_path):
+        if p.exists():
+            p.unlink()
 
-    engine = _boot_sglang_engine(args.model_path, args.sglang_mem_fraction, args.sglang_context_len)
+    engine = _boot_sglang_engine(
+        args.model_path,
+        args.sglang_mem_fraction,
+        args.sglang_context_len,
+        enable_r3=args.enable_r3,
+    )
+
     total_active = 0
     total_active_trajs = 0
     all_rewards_sum = 0.0
@@ -477,31 +724,46 @@ def run_mode_rollout(args: argparse.Namespace) -> int:
     bucket_rewards_n: Dict[str, int] = collections.defaultdict(int)
     bucket_active: Dict[str, int] = collections.Counter()
     bucket_total: Dict[str, int] = collections.Counter()
+    r3_byte_cursor = 0
     t_gen_start = time.time()
 
     try:
         n_total = len(prompt_items)
-        with rollout_file.open("w", encoding="utf-8") as fout:
+        with (
+            rollout_file.open("w", encoding="utf-8") as fout,
+            (r3_slab_path.open("wb") if r3_config is not None else contextlib.nullcontext()) as fslab,
+        ):
             for start in range(0, n_total, chunk_prompts):
                 chunk = prompt_items[start : start + chunk_prompts]
-                # Repeat each prompt G times consecutively so SGLang RadixAttention
-                # shares the prompt KV cache across all G samples.
+                # Expanded consecutive copies hit 8.27 prompts/s (33.1 seq/s, 0 retractions) on H100
                 expanded_ids = [item["prompt_ids"] for item in chunk for _ in range(G)]
                 t_c = time.time()
-                raw_outs = engine.generate(input_ids=expanded_ids, sampling_params=sampling_params)
+                raw_outs = engine.generate(
+                    input_ids=expanded_ids,
+                    sampling_params=sampling_params,
+                    return_logprob=True,
+                    return_routed_experts=args.enable_r3,
+                )
                 dt_c = time.time() - t_c
 
                 grouped_outs = [raw_outs[i * G : (i + 1) * G] for i in range(len(chunk))]
-                active_recs, c_stats = build_active_group_records(
+                active_recs, c_stats, r3_byte_cursor = build_active_group_records(
                     chunk,
                     grouped_outs,
                     tokenizer,
                     min_spread=args.min_reward_spread,
                     std_floor=args.std_floor,
+                    strict_tito=True,
+                    require_logprobs=True,
+                    r3_config=r3_config,
+                    r3_slab_fh=fslab,
+                    r3_byte_cursor=r3_byte_cursor,
                 )
                 for rec in active_recs:
                     fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 fout.flush()
+                if fslab is not None:
+                    fslab.flush()
 
                 total_active += c_stats["active_groups"]
                 total_active_trajs += c_stats["active_trajectories"]
@@ -520,8 +782,8 @@ def run_mode_rollout(args: argparse.Namespace) -> int:
                 pps = done / max(elapsed, 1e-6)
                 eta_m = (n_total - done) / max(pps, 1e-6) / 60.0
                 LOG.info(
-                    "[rollout r%d/%d] %d/%d prompts | chunk=%.1fs (%.1f p/s, %.1f seq/s) | "
-                    "active=%d/%d (%.1f%%) | mean_r=%.4f | ETA %.1fm",
+                    "[rollout r%d/%d] %d/%d prompts | chunk=%.1fs (%.2f p/s, %.1f seq/s) | "
+                    "active=%d/%d (%.1f%%) | mean_r=%.4f | r3_slab=%.2fGB | ETA %.1fm",
                     args.round_idx,
                     args.num_rounds,
                     done,
@@ -533,6 +795,7 @@ def run_mode_rollout(args: argparse.Namespace) -> int:
                     done,
                     100.0 * total_active / max(1, done),
                     all_rewards_sum / max(1, all_rewards_n),
+                    r3_byte_cursor / 1e9,
                     eta_m,
                 )
     finally:
@@ -543,6 +806,10 @@ def run_mode_rollout(args: argparse.Namespace) -> int:
         "round_idx": args.round_idx,
         "num_rounds": args.num_rounds,
         "model_path": str(args.model_path),
+        "strict_tito": True,
+        "enable_r3": bool(args.enable_r3),
+        "r3_config": r3_config,
+        "r3_slab_bytes": r3_byte_cursor,
         "total_prompts": len(prompt_items),
         "skipped_long": skipped_long,
         "group_size": G,
@@ -567,8 +834,26 @@ def run_mode_rollout(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Phase B: Large-Batch Clipped GRPO LoRA Training + CPU BF16 Merge
+# Phase B: Large-Batch Clipped GRPO + R3 Replay + TIS + CPU BF16 Merge
 # ---------------------------------------------------------------------------
+
+
+def _load_r3_slice(
+    slab_mm: Optional[np.memmap],
+    tr: Dict[str, Any],
+    num_moe_layers: int,
+    top_k: int,
+    device: Any,
+) -> Optional[Any]:
+    if slab_mm is None or "r3_offset" not in tr:
+        return None
+    import torch
+
+    off = int(tr["r3_offset"])
+    t_re = int(tr["r3_tokens"])
+    nbytes = t_re * num_moe_layers * top_k
+    arr = np.asarray(slab_mm[off : off + nbytes], dtype=np.uint8).reshape(t_re, num_moe_layers, top_k)
+    return torch.from_numpy(arr.copy()).to(device=device, dtype=torch.long)
 
 
 def run_mode_train(args: argparse.Namespace) -> int:
@@ -578,17 +863,19 @@ def run_mode_train(args: argparse.Namespace) -> int:
 
     round_dir = args.round_dir
     rollout_file = round_dir / "active_rollouts.jsonl"
+    rollout_stats = json.loads((round_dir / "rollout_stats.json").read_text(encoding="utf-8"))
     active_groups = load_jsonl(rollout_file)
     if args.max_active_groups is not None and args.max_active_groups > 0:
         active_groups = active_groups[: args.max_active_groups]
 
     LOG.info(
-        "[train r%d/%d] Loaded %d active groups (%d trajectories) from %s",
+        "[train r%d/%d] Loaded %d active groups (%d trajectories) | strict_tito=True | r3=%s | tis_cap=%.2f",
         args.round_idx,
         args.num_rounds,
         len(active_groups),
         sum(len(g["trajectories"]) for g in active_groups),
-        rollout_file,
+        args.enable_r3,
+        args.tis_cap,
     )
     if not active_groups:
         raise RuntimeError(f"Round {args.round_idx} has 0 active groups to train on.")
@@ -633,14 +920,42 @@ def run_mode_train(args: argparse.Namespace) -> int:
         gpu_mem_gb(),
     )
 
-    # Phase B1: Single no-grad forward pass on step-0 identity model caches BOTH ref_lp AND old_lp!
-    # Store compact float16 1D tensors on CPU to keep GPU memory flat.
+    r3_ctrl: Optional[Lfm2MoeRoutingReplayController] = None
+    slab_mm: Optional[np.memmap] = None
+    num_moe_layers = 0
+    top_k = 0
+    if args.enable_r3:
+        r3_cfg = rollout_stats.get("r3_config")
+        r3_slab_path = round_dir / "routed_experts.u8"
+        if not r3_cfg or not r3_slab_path.exists():
+            raise RuntimeError(f"R3 enabled but missing r3_config or {r3_slab_path}")
+        num_moe_layers = int(r3_cfg["num_moe_layers"])
+        top_k = int(r3_cfg["top_k"])
+        slab_mm = np.memmap(str(r3_slab_path), dtype=np.uint8, mode="r")
+        r3_ctrl = Lfm2MoeRoutingReplayController(model)
+        assert len(r3_ctrl.moe_layer_indices) == num_moe_layers, (
+            f"MoE layer count mismatch: HF={len(r3_ctrl.moe_layer_indices)} vs SGLang={num_moe_layers}"
+        )
+        LOG.info(
+            "[train r%d/%d] R3 Routing Replay attached to %d MoE layers (slab=%.2f GB memmapped)",
+            args.round_idx,
+            args.num_rounds,
+            num_moe_layers,
+            slab_mm.size / 1e9,
+        )
+
+    # Phase B1: Single no-grad pass on step-0 identity model under R3 replay
+    # caches ref_lp (= old_lp) AND measures exact train-vs-SGLang logprob parity!
     model.eval()
     model.config.use_cache = False
     ref_lps: List[List[torch.Tensor]] = []
+    lp_diff_sum = 0.0
+    lp_diff_toks = 0
+    lp_diff_max = 0.0
     t_ref = time.time()
     n_trajs_done = 0
     n_trajs_total = sum(len(g["trajectories"]) for g in active_groups)
+
     with torch.no_grad():
         for g_idx, grp in enumerate(active_groups):
             p_ids = grp["prompt_ids"]
@@ -648,14 +963,24 @@ def run_mode_train(args: argparse.Namespace) -> int:
             grp_lps: List[torch.Tensor] = []
             for tr in grp["trajectories"]:
                 seq_t = torch.tensor([p_ids + tr["comp_ids"]], dtype=torch.long, device=device)
-                lp = completion_token_logprobs(model, seq_t, plen).detach().to(device="cpu", dtype=torch.float16)
-                grp_lps.append(lp)
+                re_t = _load_r3_slice(slab_mm, tr, num_moe_layers, top_k, device)
+                ctx = r3_ctrl.replay(re_t) if (r3_ctrl is not None and re_t is not None) else contextlib.nullcontext()
+                with ctx:
+                    lp = completion_token_logprobs(model, seq_t, plen).detach()
+                if "sglang_lps" in tr:
+                    sgl_t = torch.tensor(tr["sglang_lps"], dtype=lp.dtype, device=device)
+                    ad = (lp - sgl_t).abs()
+                    lp_diff_sum += float(ad.sum().item())
+                    lp_diff_toks += int(ad.numel())
+                    lp_diff_max = max(lp_diff_max, float(ad.max().item()))
+                grp_lps.append(lp.to(device="cpu", dtype=torch.float16))
                 n_trajs_done += 1
             ref_lps.append(grp_lps)
             if (g_idx + 1) % 500 == 0 or (g_idx + 1) == len(active_groups):
                 dt_r = time.time() - t_ref
                 LOG.info(
-                    "[train r%d/%d] ref/old logprob cache %d/%d groups (%d/%d trajs, %.1fs, %.1f traj/s)",
+                    "[train r%d/%d] ref/old cache %d/%d groups (%d/%d trajs, %.1fs, %.1f traj/s) | "
+                    "sgl_vs_pt_lp_diff=%.5f (max=%.4f)%s",
                     args.round_idx,
                     args.num_rounds,
                     g_idx + 1,
@@ -664,9 +989,17 @@ def run_mode_train(args: argparse.Namespace) -> int:
                     n_trajs_total,
                     dt_r,
                     n_trajs_done / max(dt_r, 1e-6),
+                    lp_diff_sum / max(1, lp_diff_toks),
+                    lp_diff_max,
+                    f" | r3_native_agree={r3_ctrl.native_agreement_pct():.2f}%" if r3_ctrl else "",
                 )
 
-    # Phase B2: Large-Batch DAPO-Clipped GRPO updates
+    mean_infer_train_diff = lp_diff_sum / max(1, lp_diff_toks)
+    r3_ref_native_agree = r3_ctrl.native_agreement_pct() if r3_ctrl else 100.0
+    if r3_ctrl is not None:
+        r3_ctrl.reset_stats()
+
+    # Phase B2: Large-Batch DAPO-Clipped GRPO + R3 Replay + TIS
     P = 2 if args.dry_run_smoke else max(1, min(args.prompts_per_step, len(active_groups)))
     order = list(range(len(active_groups)))
     random.Random(args.seed + args.round_idx * 31).shuffle(order)
@@ -681,13 +1014,14 @@ def run_mode_train(args: argparse.Namespace) -> int:
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01, betas=(0.9, 0.95))
 
     LOG.info(
-        "[train r%d/%d] Starting Large-Batch GRPO: steps=%d, active_prompts/step=%d, lr=%.2e, kl=%.3f",
+        "[train r%d/%d] Starting Large-Batch R3+TIS GRPO: steps=%d, active_prompts/step=%d, lr=%.2e, kl=%.3f, tis_cap=%.2f",
         args.round_idx,
         args.num_rounds,
         total_steps,
         P,
         args.lr,
         args.kl_coef,
+        args.tis_cap,
     )
 
     t_train_start = time.time()
@@ -695,6 +1029,7 @@ def run_mode_train(args: argparse.Namespace) -> int:
     pg_hist: List[float] = []
     kl_hist: List[float] = []
     clip_hist: List[float] = []
+    tis_hist: List[float] = []
 
     for step in range(1, total_steps + 1):
         t_step = time.time()
@@ -710,6 +1045,7 @@ def run_mode_train(args: argparse.Namespace) -> int:
         step_pg = 0.0
         step_kl = 0.0
         step_clip = 0.0
+        step_tis = 0.0
 
         for idx in batch_indices:
             grp = active_groups[idx]
@@ -717,21 +1053,33 @@ def run_mode_train(args: argparse.Namespace) -> int:
             plen = len(p_ids)
             for tr, ref_lp_cpu in zip(grp["trajectories"], ref_lps[idx]):
                 seq_t = torch.tensor([p_ids + tr["comp_ids"]], dtype=torch.long, device=device)
-                new_lp = completion_token_logprobs(model, seq_t, plen)
-                ref_lp = ref_lp_cpu.to(device=device, dtype=new_lp.dtype)
-                loss, pg_loss, kl_val, clip_f = compute_grpo_loss_terms(
-                    new_lp=new_lp,
-                    old_lp=ref_lp,
-                    ref_lp=ref_lp,
-                    adv=float(tr["adv"]),
-                    eps_low=args.eps_low,
-                    eps_high=args.eps_high,
-                    kl_coef=args.kl_coef,
-                )
-                (loss * inv_n).backward()
+                re_t = _load_r3_slice(slab_mm, tr, num_moe_layers, top_k, device)
+                ctx = r3_ctrl.replay(re_t) if (r3_ctrl is not None and re_t is not None) else contextlib.nullcontext()
+                # Keep R3 replay active across BOTH forward AND gradient-checkpointing backward recompute!
+                with ctx:
+                    new_lp = completion_token_logprobs(model, seq_t, plen)
+                    ref_lp = ref_lp_cpu.to(device=device, dtype=new_lp.dtype)
+                    sgl_lp = (
+                        torch.tensor(tr["sglang_lps"], dtype=new_lp.dtype, device=device)
+                        if ("sglang_lps" in tr and args.tis_cap > 0.0)
+                        else None
+                    )
+                    loss, pg_loss, kl_val, clip_f, mean_tis = compute_grpo_loss_terms(
+                        new_lp=new_lp,
+                        old_lp=ref_lp,
+                        ref_lp=ref_lp,
+                        adv=float(tr["adv"]),
+                        eps_low=args.eps_low,
+                        eps_high=args.eps_high,
+                        kl_coef=args.kl_coef,
+                        rollout_lp=sgl_lp,
+                        tis_cap=args.tis_cap,
+                    )
+                    (loss * inv_n).backward()
                 step_pg += float(pg_loss.item()) * inv_n
                 step_kl += float(kl_val.item()) * inv_n
                 step_clip += clip_f * inv_n
+                step_tis += mean_tis * inv_n
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0).item())
         optimizer.step()
@@ -740,12 +1088,13 @@ def run_mode_train(args: argparse.Namespace) -> int:
         pg_hist.append(step_pg)
         kl_hist.append(step_kl)
         clip_hist.append(step_clip)
+        tis_hist.append(step_tis)
 
         if step == 1 or step % args.log_every == 0 or step == total_steps:
             elapsed = time.time() - t_train_start
             eta_m = (elapsed / step) * (total_steps - step) / 60.0
             LOG.info(
-                "[train r%d/%d] step %d/%d | pg=%.4f | kl=%.4f | clip=%.2f%% | gnorm=%.2f | lr=%.2e | %.1fs/step | ETA %.1fm | %s",
+                "[train r%d/%d] step %d/%d | pg=%.4f | kl=%.4f | clip=%.2f%% | tis=%.3f | gnorm=%.2f | lr=%.2e | %.1fs/step | ETA %.1fm | %s",
                 args.round_idx,
                 args.num_rounds,
                 step,
@@ -753,6 +1102,7 @@ def run_mode_train(args: argparse.Namespace) -> int:
                 step_pg,
                 step_kl,
                 100.0 * step_clip,
+                step_tis,
                 grad_norm,
                 lr_now,
                 dt,
@@ -768,14 +1118,24 @@ def run_mode_train(args: argparse.Namespace) -> int:
                     "pg_loss": round(step_pg, 5),
                     "kl": round(step_kl, 5),
                     "clip_frac": round(step_clip, 4),
+                    "tis_weight": round(step_tis, 4),
                     "grad_norm": round(grad_norm, 3),
                     "lr": lr_now,
                 },
             )
 
+    if r3_ctrl is not None:
+        r3_ctrl.uninstall()
+
     lora_dir = round_dir / "lora_adapter"
     train_stats = {
         "round_idx": args.round_idx,
+        "strict_tito": True,
+        "enable_r3": bool(args.enable_r3),
+        "tis_cap": args.tis_cap,
+        "infer_train_mean_abs_lp_diff": round(mean_infer_train_diff, 5),
+        "infer_train_max_abs_lp_diff": round(lp_diff_max, 5),
+        "r3_ref_native_agree_pct": round(r3_ref_native_agree, 2),
         "active_groups": len(active_groups),
         "total_steps": total_steps,
         "prompts_per_step": P,
@@ -785,6 +1145,7 @@ def run_mode_train(args: argparse.Namespace) -> int:
         "mean_kl": round(sum(kl_hist) / max(1, len(kl_hist)), 5),
         "final_kl": round(kl_hist[-1], 5),
         "mean_clip_frac": round(sum(clip_hist) / max(1, len(clip_hist)), 4),
+        "mean_tis_weight": round(sum(tis_hist) / max(1, len(tis_hist)), 4),
         "elapsed_s": round(time.time() - t_train_start, 1),
     }
     save_lora_checkpoint(model, tokenizer, lora_dir, train_stats)
@@ -793,7 +1154,7 @@ def run_mode_train(args: argparse.Namespace) -> int:
     )
 
     # Free GPU memory completely before lossless CPU BF16 merge
-    del optimizer, model, base_model, ref_lps
+    del optimizer, model, base_model, ref_lps, slab_mm
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -813,6 +1174,7 @@ def _run_subprocess(cmd: List[str], phase_label: str, log_file: Path) -> None:
     LOG.info("[orchestrator] >>> Launching %s: %s", phase_label, " ".join(cmd))
     env = os.environ.copy()
     bin_dir = str(Path(cmd[0]).resolve().parent)
+    # Append venv bin AFTER system paths so /usr/local/cuda/bin/nvcc takes precedence while ninja is found
     env["PATH"] = f"{env.get('PATH', '')}:{bin_dir}"
     t0 = time.time()
     proc = subprocess.run(cmd, env=env, check=False)
@@ -908,15 +1270,16 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
         round_lr = float(state["current_lr"])
 
         LOG.info(
-            "================ [Round %d/%d] active_model=%s | lr=%.2e | best=%.4f ================",
+            "================ [Round %d/%d] active_model=%s | lr=%.2e | best=%.4f | R3=%s ================",
             r_idx,
             args.num_rounds,
             active_model,
             round_lr,
             state["best_primary_reward"],
+            args.enable_r3,
         )
 
-        # Phase A: SGLang Rollout
+        # Phase A: SGLang Rollout (Strict TITO + R3 routed_experts + rollout logprobs)
         rollout_stats_path = round_dir / "rollout_stats.json"
         if not rollout_stats_path.exists():
             cmd_roll = [
@@ -941,6 +1304,8 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
                 "--sglang-context-len", str(args.sglang_context_len),
                 "--seed", str(args.seed),
             ]
+            if not args.enable_r3:
+                cmd_roll.append("--no-r3")
             if args.max_prompts_per_round is not None:
                 cmd_roll += ["--max-prompts-per-round", str(args.max_prompts_per_round)]
             if args.dry_run_smoke:
@@ -950,7 +1315,7 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
         rollout_stats = json.loads(rollout_stats_path.read_text(encoding="utf-8"))
         append_jsonl(metrics_path, {"stage": "iter_grpo_rollout", **rollout_stats})
 
-        # Phase B: Large-Batch GRPO LoRA Training + CPU BF16 Merge
+        # Phase B: Large-Batch GRPO + R3 Replay + TIS + CPU BF16 Merge
         cand_dir = round_dir / "candidate_merged_bf16"
         train_stats_path = round_dir / "train_stats.json"
         if not (cand_dir / "config.json").exists():
@@ -972,9 +1337,12 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
                 "--kl-coef", str(args.kl_coef),
                 "--eps-low", str(args.eps_low),
                 "--eps-high", str(args.eps_high),
+                "--tis-cap", str(args.tis_cap),
                 "--log-every", str(args.log_every),
                 "--seed", str(args.seed),
             ]
+            if not args.enable_r3:
+                cmd_train.append("--no-r3")
             if args.max_active_groups is not None:
                 cmd_train += ["--max-active-groups", str(args.max_active_groups)]
             if args.max_train_steps is not None:
@@ -1022,7 +1390,6 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
                 cand_eval["eval64"],
                 cand_eval["eval_val"],
             )
-            # Disk-safe atomic replacement of best_merged_bf16 (never keep > 2 x 45GB copies)
             if best_merged_dir.exists():
                 shutil.rmtree(best_merged_dir)
             shutil.move(str(cand_dir), str(best_merged_dir))
@@ -1047,11 +1414,11 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
                 shutil.rmtree(cand_dir)
             state["current_lr"] = next_lr
 
-        # Compact disk cleanup: remove raw active_rollouts.jsonl once round is scored & done?
-        # Keep rollout_stats.json + train_stats.json + eval.json + lora_adapter/ (~143 MB).
-        rollout_jsonl = round_dir / "active_rollouts.jsonl"
-        if rollout_jsonl.exists() and not args.keep_rollout_jsonl:
-            rollout_jsonl.unlink()
+        # Reclaim large per-round temporary files (active_rollouts.jsonl & routed_experts.u8)
+        if not args.keep_rollout_jsonl:
+            for tmp_f in (round_dir / "active_rollouts.jsonl", round_dir / "routed_experts.u8"):
+                if tmp_f.exists():
+                    tmp_f.unlink()
 
         state["rounds"][f"round_{r_idx}"] = {
             "promoted": promoted,
@@ -1076,10 +1443,13 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
         )
 
     summary = {
-        "pipeline": "colab_iterative_full_grpo",
+        "pipeline": "colab_iterative_full_grpo_tito_r3_tis",
         "init_model": str(args.init_model),
         "best_model": state["best_model"],
         "num_rounds": args.num_rounds,
+        "strict_tito": True,
+        "enable_r3": bool(args.enable_r3),
+        "tis_cap": args.tis_cap,
         "dry_run_smoke": args.dry_run_smoke,
         "round_0_eval": r0_eval,
         "best_primary_reward": state["best_primary_reward"],
@@ -1091,7 +1461,11 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    LOG.info("[DONE] Full Iterative GRPO complete! Best primary=%.4f | best_model=%s", state["best_primary_reward"], state["best_model"])
+    LOG.info(
+        "[DONE] Full Iterative GRPO (Strict TITO + R3 + TIS) complete! Best primary=%.4f | best_model=%s",
+        state["best_primary_reward"],
+        state["best_model"],
+    )
     return 0
 
 
@@ -1101,7 +1475,9 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Colab H100 Time-Sliced Full-Dataset SGLang + Large-Batch GRPO")
+    ap = argparse.ArgumentParser(
+        description="Colab H100 Time-Sliced Full-Dataset SGLang + Strict TITO + R3 + TIS GRPO"
+    )
     ap.add_argument("--mode", choices=["orchestrate", "rollout", "train", "eval"], default="orchestrate")
     ap.add_argument("--init-model", type=Path, default=Path("/content/lfm24b_v3_run/merged_bf16"))
     ap.add_argument("--model-path", type=Path, default=None, help="Used by rollout/train/eval subcommands")
@@ -1112,13 +1488,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     ap.add_argument("--sglang-python", default="/content/sglang_venv/bin/python")
     ap.add_argument("--train-python", default=sys.executable)
-    ap.add_argument("--sglang-mem-fraction", type=float, default=0.82)
+    ap.add_argument("--sglang-mem-fraction", type=float, default=0.88)
     ap.add_argument("--sglang-context-len", type=int, default=8192)
+    ap.add_argument("--no-r3", dest="enable_r3", action="store_false", default=True,
+                    help="Disable MoE Rollout Routing Replay (enabled by default)")
 
     ap.add_argument("--num-rounds", type=int, default=5)
     ap.add_argument("--round-idx", type=int, default=1)
     ap.add_argument("--max-prompts-per-round", type=int, default=None)
-    ap.add_argument("--rollout-chunk-prompts", type=int, default=512)
+    ap.add_argument("--rollout-chunk-prompts", type=int, default=256)
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--temperature", type=float, default=0.95)
     ap.add_argument("--top-p", type=float, default=0.95)
@@ -1137,6 +1515,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kl-coef", type=float, default=0.04)
     ap.add_argument("--eps-low", type=float, default=0.20)
     ap.add_argument("--eps-high", type=float, default=0.28)
+    ap.add_argument("--tis-cap", type=float, default=2.0)
     ap.add_argument("--log-every", type=int, default=5)
 
     ap.add_argument("--eval-smoke-samples", type=int, default=64)

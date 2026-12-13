@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Offline unit tests for `model_training/train_colab_iterative_rl.py`."""
+"""Offline unit tests for `model_training/train_colab_iterative_rl.py` (TITO + R3 + TIS + GRPO)."""
 
 from __future__ import annotations
 
+import base64
 import collections
+import io
 import math
 import unittest
+
+import numpy as np
 
 from model_training.train_colab_iterative_rl import (
     build_active_group_records,
     compute_clean_group_advantages,
     compute_grpo_loss_terms,
-    extract_completion_token_ids,
+    decode_routed_experts_u8,
+    extract_strict_tito_completion,
     partition_rl_rows_stratified,
 )
 
@@ -62,22 +67,18 @@ class TestTrainColabIterativeRL(unittest.TestCase):
         self.assertEqual(sum(len(x) for x in s1), 53)
 
     def test_compute_clean_group_advantages_filters_tiny_spread_and_floors_std(self) -> None:
-        # Zero variance -> filtered out
         advs, ok = compute_clean_group_advantages([1.0, 1.0, 1.0, 1.0])
         self.assertFalse(ok)
         self.assertEqual(advs, [0.0, 0.0, 0.0, 0.0])
 
-        # Tiny spread below min_spread=0.05 -> filtered out
         advs, ok = compute_clean_group_advantages([0.92, 0.94, 0.93, 0.92], min_spread=0.05)
         self.assertFalse(ok)
 
-        # Moderate spread -> std floored at 0.15, zero-sum
         advs, ok = compute_clean_group_advantages([0.90, 0.90, 0.90, 0.80], min_spread=0.05, std_floor=0.15)
         self.assertTrue(ok)
         self.assertAlmostEqual(sum(advs), 0.0, places=6)
-        self.assertLess(abs(advs[3]), 1.0)  # std floor prevents blow-up
+        self.assertLess(abs(advs[3]), 1.0)
 
-        # High spread -> zero-sum, positive for winner, negative for loser
         advs, ok = compute_clean_group_advantages([1.0, 0.5, -0.5, -1.0])
         self.assertTrue(ok)
         self.assertAlmostEqual(sum(advs), 0.0, places=6)
@@ -85,27 +86,62 @@ class TestTrainColabIterativeRL(unittest.TestCase):
         self.assertGreater(advs[1], advs[2])
         self.assertGreater(advs[2], advs[3])
 
-    def test_extract_completion_token_ids_prefers_output_ids_and_preserves_tool_tags(self) -> None:
+    def test_strict_tito_enforces_exact_output_ids_and_logprob_alignment(self) -> None:
         tok = _DummyTokenizer()
-        out_with_ids = {
+        good = {
             "text": "<|tool_call_start|>[ping(x=1)]<|tool_call_end|><|im_end|>",
             "output_ids": [101, 102, 103, 7],
-            "meta_info": {"finish_reason": {"type": "stop"}},
+            "meta_info": {
+                "output_token_logprobs": [
+                    (-0.1, 101, None),
+                    (-0.2, 102, None),
+                    (-0.3, 103, None),
+                    (-0.01, 7, None),
+                ]
+            },
         }
-        c_ids, clean = extract_completion_token_ids(out_with_ids, tok, eos_id=7, pad_id=0)
+        c_ids, clean, lps = extract_strict_tito_completion(
+            good, tok, strict_tito=True, require_logprobs=True
+        )
         self.assertEqual(c_ids, [101, 102, 103, 7])
         self.assertEqual(clean, "<|tool_call_start|>[ping(x=1)]<|tool_call_end|>")
+        self.assertEqual(lps, [-0.1, -0.2, -0.3, -0.01])
 
-        # Fallback re-encode appends EOS on stop
-        out_no_ids = {
-            "text": '{"action_type": "click", "index": 3}',
-            "meta_info": {"finish_reason": {"type": "stop"}},
+        # Missing output_ids under strict_tito=True must raise!
+        with self.assertRaises(ValueError):
+            extract_strict_tito_completion({"text": "hello"}, tok, strict_tito=True)
+
+        # Mismatched token ID inside output_token_logprobs must raise!
+        bad_lp = {
+            "text": "hi",
+            "output_ids": [101, 102],
+            "meta_info": {"output_token_logprobs": [(-0.1, 101, None), (-0.2, 999, None)]},
         }
-        c_ids2, clean2 = extract_completion_token_ids(out_no_ids, tok, eos_id=7, pad_id=0)
-        self.assertEqual(c_ids2[-1], 7)
-        self.assertEqual(clean2, '{"action_type": "click", "index": 3}')
+        with self.assertRaises(ValueError):
+            extract_strict_tito_completion(bad_lp, tok, strict_tito=True, require_logprobs=True)
 
-    def test_build_active_group_records_scores_with_miles_reward(self) -> None:
+    def test_decode_routed_experts_u8_slices_moe_layers_cleanly(self) -> None:
+        # Simulate LFM2-24B layout: T=5 tokens, 6 total layers (2 dense + 4 MoE), top_k=4
+        full = np.zeros((5, 6, 4), dtype=np.int32)
+        for t in range(5):
+            for lyr in range(2, 6):
+                full[t, lyr] = [lyr, (lyr + t) % 64, (lyr + 2 * t) % 64, 63]
+        b64 = base64.b64encode(full.tobytes()).decode("utf-8")
+
+        u8 = decode_routed_experts_u8(
+            b64, expected_tokens=5, num_hidden_layers=6, num_dense_layers=2, top_k=4
+        )
+        self.assertEqual(u8.dtype, np.uint8)
+        self.assertEqual(u8.shape, (5, 4, 4))
+        np.testing.assert_array_equal(u8, full[:, 2:, :].astype(np.uint8))
+
+        # Wrong token length must fail loudly
+        with self.assertRaises(ValueError):
+            decode_routed_experts_u8(
+                b64, expected_tokens=6, num_hidden_layers=6, num_dense_layers=2, top_k=4
+            )
+
+    def test_build_active_group_records_tito_r3_slab_and_miles_reward(self) -> None:
         tok = _DummyTokenizer()
         item = {
             "prompt_ids": [1, 2, 3, 4],
@@ -119,24 +155,55 @@ class TestTrainColabIterativeRL(unittest.TestCase):
             },
             "metadata": {"task_type": "tool_call", "bucket": "tool_call", "subtype": "single"},
         }
+        # prompt_len=4, comp_len=3 -> T_re = 4 + 3 - 1 = 6; 4 total layers (2 dense + 2 MoE), top_k=2
+        re_good = np.full((6, 4, 2), 11, dtype=np.int32)
+        re_bad = np.full((6, 4, 2), 29, dtype=np.int32)
         good_out = {
             "text": '<|tool_call_start|>[get_weather(city="Tokyo")]<|tool_call_end|><|im_end|>',
             "output_ids": [20, 21, 7],
+            "meta_info": {
+                "output_token_logprobs": [(-0.05, 20, None), (-0.04, 21, None), (-0.01, 7, None)],
+                "routed_experts": base64.b64encode(re_good.tobytes()).decode("utf-8"),
+            },
         }
         bad_out = {
             "text": "I cannot check the weather right now.<|im_end|>",
             "output_ids": [30, 31, 7],
+            "meta_info": {
+                "output_token_logprobs": [(-0.8, 30, None), (-0.7, 31, None), (-0.02, 7, None)],
+                "routed_experts": base64.b64encode(re_bad.tobytes()).decode("utf-8"),
+            },
         }
-        active, stats = build_active_group_records([item], [[good_out, bad_out]], tok)
+        slab = io.BytesIO()
+        r3_cfg = {"num_hidden_layers": 4, "num_dense_layers": 2, "num_moe_layers": 2, "top_k": 2}
+        active, stats, end_cursor = build_active_group_records(
+            [item],
+            [[good_out, bad_out]],
+            tok,
+            strict_tito=True,
+            require_logprobs=True,
+            r3_config=r3_cfg,
+            r3_slab_fh=slab,
+            r3_byte_cursor=0,
+        )
         self.assertEqual(stats["total_prompts"], 1)
         self.assertEqual(stats["active_groups"], 1)
-        self.assertEqual(len(active), 1)
+        self.assertEqual(end_cursor, 2 * (6 * 2 * 2))
         trajs = active[0]["trajectories"]
         self.assertGreater(trajs[0]["reward"], trajs[1]["reward"])
         self.assertGreater(trajs[0]["adv"], 0.0)
         self.assertLess(trajs[1]["adv"], 0.0)
+        self.assertEqual(trajs[0]["sglang_lps"], [-0.05, -0.04, -0.01])
 
-    def test_compute_grpo_loss_terms_dapo_clip_and_k3_kl(self) -> None:
+        raw_buf = slab.getvalue()
+        off0, t0 = trajs[0]["r3_offset"], trajs[0]["r3_tokens"]
+        off1, t1 = trajs[1]["r3_offset"], trajs[1]["r3_tokens"]
+        arr0 = np.frombuffer(raw_buf[off0 : off0 + t0 * 2 * 2], dtype=np.uint8).reshape(t0, 2, 2)
+        arr1 = np.frombuffer(raw_buf[off1 : off1 + t1 * 2 * 2], dtype=np.uint8).reshape(t1, 2, 2)
+        self.assertTrue(np.all(arr0 == 11))
+        self.assertTrue(np.all(arr1 == 29))
+
+    def test_compute_grpo_loss_terms_dapo_clip_tis_and_k3_kl(self) -> None:
         try:
             import torch
         except ImportError:
@@ -144,22 +211,35 @@ class TestTrainColabIterativeRL(unittest.TestCase):
 
         ref_lp = torch.tensor([-1.0, -2.0, -0.5])
         old_lp = ref_lp.clone()
+        rollout_lp = ref_lp.clone()
 
-        # At identity (new == old == ref), KL == 0 and ratio == 1
         new_lp_id = ref_lp.clone().requires_grad_(True)
-        loss, pg, kl, clip_f = compute_grpo_loss_terms(new_lp_id, old_lp, ref_lp, adv=1.5, kl_coef=0.04)
+        loss, pg, kl, clip_f, tis_w = compute_grpo_loss_terms(
+            new_lp_id, old_lp, ref_lp, adv=1.5, kl_coef=0.04, rollout_lp=rollout_lp, tis_cap=2.0
+        )
         self.assertAlmostEqual(float(kl.item()), 0.0, places=6)
         self.assertAlmostEqual(float(pg.item()), -1.5, places=6)
         self.assertAlmostEqual(clip_f, 0.0, places=6)
+        self.assertAlmostEqual(tis_w, 1.0, places=6)
         loss.backward()
         self.assertIsNotNone(new_lp_id.grad)
 
-        # Positive shift beyond eps_high=0.28 -> clipped!
+        # TIS capping when old_lp >> rollout_lp (e.g. +3.0 -> exp(3) ~ 20.1 capped to 2.0)
+        diverged_rollout = old_lp - 3.0
         new_lp_hi = (old_lp + math.log(1.8)).detach().requires_grad_(True)
-        loss2, pg2, kl2, clip_f2 = compute_grpo_loss_terms(
-            new_lp_hi, old_lp, ref_lp, adv=1.0, eps_low=0.20, eps_high=0.28, kl_coef=0.04
+        loss2, pg2, kl2, clip_f2, tis_w2 = compute_grpo_loss_terms(
+            new_lp_hi,
+            old_lp,
+            ref_lp,
+            adv=1.0,
+            eps_low=0.20,
+            eps_high=0.28,
+            kl_coef=0.04,
+            rollout_lp=diverged_rollout,
+            tis_cap=2.0,
         )
-        self.assertAlmostEqual(float(pg2.item()), -1.28, places=4)
+        self.assertAlmostEqual(tis_w2, 2.0, places=5)
+        self.assertAlmostEqual(float(pg2.item()), -1.28 * 2.0, places=4)
         self.assertGreater(float(kl2.item()), 0.0)
         self.assertAlmostEqual(clip_f2, 1.0, places=6)
 
