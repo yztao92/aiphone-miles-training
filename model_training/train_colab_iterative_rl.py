@@ -1204,7 +1204,7 @@ def run_mode_train(args: argparse.Namespace) -> int:
 def _run_subprocess(cmd: List[str], phase_label: str, log_file: Path) -> None:
     LOG.info("[orchestrator] >>> Launching %s: %s", phase_label, " ".join(cmd))
     env = os.environ.copy()
-    bin_dir = str(Path(cmd[0]).resolve().parent)
+    bin_dir = str(Path(cmd[0]).parent)
     # Append venv bin AFTER system paths so /usr/local/cuda/bin/nvcc takes precedence while ninja is found
     env["PATH"] = f"{env.get('PATH', '')}:{bin_dir}"
     t0 = time.time()
@@ -1561,15 +1561,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    handlers: List[logging.Handler] = [logging.StreamHandler(sys.stdout)]
-    handlers.append(logging.FileHandler(args.out_dir / "train.log", encoding="utf-8"))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%H:%M:%S",
-        handlers=handlers,
+        handlers=[logging.StreamHandler(sys.stdout)],
         force=True,
     )
+    fh = logging.FileHandler(args.out_dir / "train.log", encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", datefmt="%H:%M:%S"))
+    LOG.addHandler(fh)
 
     if args.mode == "orchestrate":
         return run_mode_orchestrate(args)
