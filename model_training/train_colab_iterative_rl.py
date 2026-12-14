@@ -65,6 +65,7 @@ if str(REPO_ROOT) not in sys.path:
 from model_training.train_colab_miles_v3 import (
     _cosine_lr,
     append_jsonl,
+    apply_chat_ids,
     clean_generated_completion,
     completion_token_logprobs,
     discover_lora_target_modules,
@@ -75,6 +76,7 @@ from model_training.train_colab_miles_v3 import (
     save_lora_checkpoint,
     score_grpo_completion,
     stratified_sample_rl_rows,
+    validate_v3_manifest,
 )
 
 LOG = logging.getLogger("colab_iter_rl")
@@ -1201,6 +1203,37 @@ def run_mode_train(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def verify_rl_dataset_safety_lock(args: argparse.Namespace) -> Dict[str, Any]:
+    """
+    Safety Lock #2: Validates `args.data_dir/manifest.json` (`pruner_hash` match +
+    `eval_verified=True` with matching `eval_verified_pruner_hash` for non-smoke runs)
+    before booting SGLang or starting GRPO GPU compute.
+    """
+    require_eval_verified = (not bool(getattr(args, "dry_run_smoke", False))) and (
+        not bool(getattr(args, "allow_unverified", False))
+    )
+    manifest = validate_v3_manifest(
+        Path(args.data_dir),
+        expected_pruner_hash=getattr(args, "expected_pruner_hash", None),
+        require_eval_verified=require_eval_verified,
+    )
+    LOG.info(
+        "[safety-lock] Verified dataset %s (pruner_hash=%s, eval_verified=%s, require_eval_verified=%s)",
+        args.data_dir,
+        manifest.get("pruner_hash"),
+        manifest.get("eval_verified"),
+        require_eval_verified,
+    )
+    return manifest
+
+
+def _append_safety_lock_flags(cmd: List[str], args: argparse.Namespace) -> None:
+    if getattr(args, "allow_unverified", False):
+        cmd.append("--allow-unverified")
+    if getattr(args, "expected_pruner_hash", None):
+        cmd += ["--expected-pruner-hash", str(args.expected_pruner_hash)]
+
+
 def _run_subprocess(cmd: List[str], phase_label: str, log_file: Path) -> None:
     LOG.info("[orchestrator] >>> Launching %s: %s", phase_label, " ".join(cmd))
     env = os.environ.copy()
@@ -1263,6 +1296,7 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
         ]
         if args.dry_run_smoke:
             cmd_eval0.append("--dry-run-smoke")
+        _append_safety_lock_flags(cmd_eval0, args)
         _run_subprocess(cmd_eval0, "round_0_eval", log_file)
 
     r0_eval = json.loads(r0_eval_path.read_text(encoding="utf-8"))
@@ -1341,6 +1375,7 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
                 cmd_roll += ["--max-prompts-per-round", str(args.max_prompts_per_round)]
             if args.dry_run_smoke:
                 cmd_roll.append("--dry-run-smoke")
+            _append_safety_lock_flags(cmd_roll, args)
             _run_subprocess(cmd_roll, f"round_{r_idx}_rollout", log_file)
 
         rollout_stats = json.loads(rollout_stats_path.read_text(encoding="utf-8"))
@@ -1380,6 +1415,7 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
                 cmd_train += ["--max-train-steps", str(args.max_train_steps)]
             if args.dry_run_smoke:
                 cmd_train.append("--dry-run-smoke")
+            _append_safety_lock_flags(cmd_train, args)
             _run_subprocess(cmd_train, f"round_{r_idx}_train", log_file)
 
         train_stats = json.loads(train_stats_path.read_text(encoding="utf-8"))
@@ -1405,6 +1441,7 @@ def run_mode_orchestrate(args: argparse.Namespace) -> int:
             ]
             if args.dry_run_smoke:
                 cmd_eval.append("--dry-run-smoke")
+            _append_safety_lock_flags(cmd_eval, args)
             _run_subprocess(cmd_eval, f"round_{r_idx}_eval", log_file)
 
         cand_eval = json.loads(cand_eval_path.read_text(encoding="utf-8"))
@@ -1520,7 +1557,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sglang-python", default="/content/sglang_venv/bin/python")
     ap.add_argument("--train-python", default=sys.executable)
     ap.add_argument("--sglang-mem-fraction", type=float, default=0.88)
-    ap.add_argument("--sglang-context-len", type=int, default=8192)
+    ap.add_argument("--sglang-context-len", type=int, default=8704)
     ap.add_argument("--no-r3", dest="enable_r3", action="store_false", default=True,
                     help="Disable MoE Rollout Routing Replay (enabled by default)")
 
@@ -1531,14 +1568,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--temperature", type=float, default=0.95)
     ap.add_argument("--top-p", type=float, default=0.95)
-    ap.add_argument("--max-prompt-len", type=int, default=6144)
-    ap.add_argument("--max-new-tokens", type=int, default=384)
+    ap.add_argument("--max-prompt-len", type=int, default=7680)
+    ap.add_argument("--max-new-tokens", type=int, default=512)
     ap.add_argument("--min-reward-spread", type=float, default=0.05)
     ap.add_argument("--std-floor", type=float, default=0.15)
 
     ap.add_argument("--lora-r", type=int, default=64)
     ap.add_argument("--lora-alpha", type=int, default=128)
-    ap.add_argument("--lora-dropout", type=float, default=0.05)
+    ap.add_argument("--lora-dropout", type=float, default=0.0)
     ap.add_argument("--prompts-per-step", type=int, default=32)
     ap.add_argument("--max-active-groups", type=int, default=None)
     ap.add_argument("--max-train-steps", type=int, default=None)
@@ -1552,6 +1589,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-smoke-samples", type=int, default=64)
     ap.add_argument("--eval-val-samples", type=int, default=512)
     ap.add_argument("--keep-rollout-jsonl", action="store_true")
+    ap.add_argument(
+        "--expected-pruner-hash",
+        default=None,
+        help="Safety Lock #2: expected 12-char pruner_hash (defaults to local pruner_grouped_xml.get_pruner_hash() when importable)",
+    )
+    ap.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="Safety Lock #2 bypass: allow non-smoke GRPO even when manifest.json lacks eval_verified=True",
+    )
     ap.add_argument("--dry-run-smoke", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     return ap
@@ -1571,6 +1618,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fh = logging.FileHandler(args.out_dir / "train.log", encoding="utf-8")
     fh.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", datefmt="%H:%M:%S"))
     LOG.addHandler(fh)
+
+    # Safety Lock #2: validate dataset manifest before booting SGLang or GPU training
+    verify_rl_dataset_safety_lock(args)
 
     if args.mode == "orchestrate":
         return run_mode_orchestrate(args)

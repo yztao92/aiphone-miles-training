@@ -1131,16 +1131,32 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
                 self.assertEqual(meta.get("infeasible_pool_version"), "v2")
                 self.assertNotIn('Action selected: {"action_type": "wait"}', u_txt)
 
+        # Option B: unfiltered IR MUST store ALL raw steps (0..len(act_blobs)-1) + final screen (len(act_blobs))
+        # with NO baked-in `_inf` snapshots!
+        self.assertEqual([s.step_idx for s in snaps], [0, 1, 2])
+        self.assertTrue(snaps[-1].metadata.get("is_final_screen"))
+        self.assertFalse(any(s.episode_id.endswith("_inf") for s in snaps))
+
         # Persist IR shard & re-render offline with zero GCS download -> exact byte parity!
         with tempfile.TemporaryDirectory() as td:
             ir_path = Path(td) / "ac_ir_00.jsonl.gz"
             gxml_path = Path(td) / "ac_gxml_00.jsonl"
             ir.write_snapshots_gz(ir_path, snaps)
-            rerendered = bmg.render_gxml_items_from_ir_shard(ir_path, summary_prob=1.0)
+            rerendered, rr_tel = bmg.render_gxml_items_from_ir_shard(
+                ir_path,
+                summary_prob=1.0,
+                terminal_keep_prob=1.0,
+                infeasible_prob=1.0,
+                return_telemetry=True,
+            )
             self.assertEqual(len(rerendered), len(items))
+            self.assertEqual(rr_tel["raw_non_wait_steps"], 2)
+            self.assertEqual(rr_tel["mapped_steps"], 2)
+            self.assertEqual(rr_tel["target_drop_rate"], 0.0)
             for orig, rr_it in zip(items, rerendered):
                 self.assertEqual(orig["sft"]["messages"], rr_it["sft"]["messages"])
                 self.assertEqual(orig["rl"][0]["label"], rr_it["rl"][0]["label"])
+                self.assertTrue(rr_it["sft"]["messages"][0]["content"].endswith("Your Answer:\n") or rr_it["subtype"] == "t3a_summary")
             # Cache validation checks ui_format + schema_version + pruner_hash + prompt_hash
             bmg._atomic_write_jsonl(gxml_path, rerendered)
             self.assertTrue(
@@ -1405,6 +1421,625 @@ class TestMilesGlobalDatasetBuilder(unittest.TestCase):
             self.assertFalse(bad_rep["passed"])
             self.assertIn("non_0based_contiguous_ids", bad_rep["issues"])
             self.assertIn("t3a_target_index_out_of_range", bad_rep["issues"])
+
+    def test_option_b_unfiltered_ir_render_time_filtering_and_telemetry(self) -> None:
+        import raw_ui_ir as ir
+
+        # Build 7 screens (6 actions + 1 final screen):
+        #   step 0: valid click -> maps
+        #   step 1: `wait` -> stored in IR, dropped at render time (NOT in raw_non_wait_steps)
+        #   step 2: <3 elements screen -> stored in IR, skipped at render time
+        #   step 3: pruned no-op (identical screen to step 4) -> stored in IR, skipped at render time
+        #   step 4: click off-element (misses all widgets) -> stored in IR, fails target mapping
+        #   step 5: valid click -> maps
+        #   step 6: final screen (`is_final_screen=True`) -> stored in IR even with terminal_keep_prob=0.0
+        s0 = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Search settings", editable=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="Network", clickable=True),
+                _enc_node(x1=50, y1=400, x2=400, y2=500, text="Battery", clickable=True),
+                _enc_node(x1=50, y1=550, x2=400, y2=650, text="Display", clickable=True),
+            ]
+        )
+        s1 = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Wi-Fi", clickable=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="Mobile data", clickable=True),
+                _enc_node(x1=50, y1=400, x2=400, y2=500, text="Hotspot", clickable=True),
+                _enc_node(x1=50, y1=550, x2=400, y2=650, text="VPN", clickable=True),
+            ]
+        )
+        s2_sparse = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Loading", clickable=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="Cancel", clickable=True),
+            ]
+        )
+        s3_dup = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Alpha", clickable=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="Beta", clickable=True),
+                _enc_node(x1=50, y1=400, x2=400, y2=500, text="Gamma", clickable=True),
+                _enc_node(x1=50, y1=550, x2=400, y2=650, text="Delta", clickable=True),
+            ]
+        )
+        s4_dup = s3_dup
+        s5 = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Enable Wi-Fi", clickable=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="Saved networks", clickable=True),
+                _enc_node(x1=50, y1=400, x2=400, y2=500, text="Preferences", clickable=True),
+                _enc_node(x1=50, y1=550, x2=400, y2=650, text="Data usage", clickable=True),
+            ]
+        )
+        s6_final = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Wi-Fi On", clickable=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="OfficeNet", clickable=True),
+                _enc_node(x1=50, y1=400, x2=400, y2=500, text="Add network", clickable=True),
+                _enc_node(x1=50, y1=550, x2=400, y2=650, text="Share", clickable=True),
+            ]
+        )
+        fmap = {
+            "goal": _enc_bytes_list_feature([b"Turn on Wi-Fi in Settings"]),
+            "actions": _enc_bytes_list_feature(
+                [
+                    json.dumps({"action_type": "click", "x": 150, "y": 300}).encode("utf-8"),  # step 0: Network (maps)
+                    json.dumps({"action_type": "wait"}).encode("utf-8"),                       # step 1: wait (dropped)
+                    json.dumps({"action_type": "click", "x": 150, "y": 150}).encode("utf-8"),  # step 2: <3 elems (skipped)
+                    json.dumps({"action_type": "click", "x": 150, "y": 150}).encode("utf-8"),  # step 3: noop (skipped)
+                    json.dumps({"action_type": "click", "x": 980, "y": 2350}).encode("utf-8"), # step 4: miss (unmapped)
+                    json.dumps({"action_type": "click", "x": 150, "y": 150}).encode("utf-8"),  # step 5: Enable Wi-Fi (maps)
+                ]
+            ),
+            "accessibility_trees": _enc_bytes_list_feature([s0, s1, s2_sparse, s3_dup, s4_dup, s5, s6_final]),
+        }
+
+        tel: Dict[str, Any] = {}
+        snaps, items = bmg.extract_android_control_gxml_episode(
+            fmap,
+            episode_key="ac_optb_0",
+            rng=random.Random(1),
+            terminal_keep_prob=0.0,
+            infeasible_prob=0.0,
+            summary_prob=0.0,
+            telemetry_out=tel,
+        )
+        # Unfiltered IR preserves ALL 6 action steps + final screen step_idx=6!
+        self.assertEqual([s.step_idx for s in snaps], [0, 1, 2, 3, 4, 5, 6])
+        self.assertTrue(snaps[-1].metadata.get("is_final_screen"))
+        self.assertEqual(snaps[1].gt_action_raw.get("action_type"), "wait")
+        self.assertEqual(len(items), 2)
+        self.assertEqual([it["subtype"] for it in items], ["t3a_click", "t3a_click"])
+        self.assertEqual(tel["raw_total_steps"], 6)
+        self.assertEqual(tel["raw_wait_steps"], 1)
+        self.assertEqual(tel["raw_non_wait_steps"], 5)
+        self.assertEqual(tel["skipped_lt3_elements"], 1)
+        self.assertEqual(tel["skipped_noop"], 1)
+        self.assertEqual(tel["eligible_non_noop_steps"], 3)
+        self.assertEqual(tel["mapped_steps"], 2)
+        self.assertEqual(tel["unmapped_target_steps"], 1)
+        self.assertAlmostEqual(tel["target_drop_rate"], 0.6, places=4)
+        self.assertAlmostEqual(tel["non_noop_target_drop_rate"], round(1 / 3, 4), places=4)
+
+        # Re-rendering the SAME unfiltered IR with terminal_keep_prob=1.0 & infeasible_prob=1.0 emits both!
+        items_full, tel_full = bmg.render_t3a_gxml_items_from_snapshots(
+            snaps,
+            summary_prob=0.0,
+            terminal_keep_prob=1.0,
+            infeasible_prob=1.0,
+            return_telemetry=True,
+        )
+        subs_full = [it["subtype"] for it in items_full]
+        self.assertIn("t3a_complete", subs_full)
+        self.assertIn("t3a_infeasible", subs_full)
+        self.assertEqual(tel_full["terminal_emitted"], 1)
+        self.assertEqual(tel_full["infeasible_emitted"], 1)
+        # Infeasible item shares base episode group_key (no `_inf` split leak!)
+        for it in items_full:
+            self.assertEqual(it["group_key"], "ac_optb_0")
+            self.assertEqual(it["sft"]["metadata"]["group_key"], "ac_optb_0")
+
+        # Forbidden commit click aborts episode (`blocked_danger=True`) -> suppresses post-commit steps & t3a_complete
+        s_pay = _enc_forest(
+            [
+                _enc_node(x1=50, y1=100, x2=400, y2=200, text="Order summary", clickable=True),
+                _enc_node(x1=50, y1=250, x2=400, y2=350, text="Pay Now", clickable=True),
+                _enc_node(x1=50, y1=400, x2=400, y2=500, text="Back", clickable=True),
+                _enc_node(x1=50, y1=550, x2=400, y2=650, text="Help", clickable=True),
+            ]
+        )
+        fmap_danger = {
+            "goal": _enc_bytes_list_feature([b"Review cart details in app"]),
+            "actions": _enc_bytes_list_feature(
+                [
+                    json.dumps({"action_type": "click", "x": 150, "y": 300}).encode("utf-8"),  # step 0: Network (safe)
+                    json.dumps({"action_type": "click", "x": 150, "y": 150}).encode("utf-8"),  # step 1: Wi-Fi (safe)
+                    json.dumps({"action_type": "click", "x": 150, "y": 300}).encode("utf-8"),  # step 2: Pay Now (FORBIDDEN!)
+                    json.dumps({"action_type": "click", "x": 150, "y": 150}).encode("utf-8"),  # step 3: post-commit (MUST DROP)
+                ]
+            ),
+            "accessibility_trees": _enc_bytes_list_feature([s0, s1, s_pay, s5, s6_final]),
+        }
+        tel_d: Dict[str, Any] = {}
+        snaps_d, items_d = bmg.extract_android_control_gxml_episode(
+            fmap_danger,
+            episode_key="ac_danger_0",
+            rng=random.Random(1),
+            terminal_keep_prob=1.0,
+            infeasible_prob=0.0,
+            summary_prob=0.0,
+            telemetry_out=tel_d,
+        )
+        # All 5 raw snapshots still saved in unfiltered IR, but render-time stops at Pay Now!
+        self.assertEqual(len(snaps_d), 5)
+        self.assertEqual(tel_d["skipped_danger_break"], 1)
+        self.assertEqual(len(items_d), 2)
+        self.assertNotIn("t3a_complete", [it["subtype"] for it in items_d])
+
+        # Backward compatibility: legacy pre-filtered IR (without `ir_unfiltered` / `is_final_screen`)
+        # still emits legacy `is_terminal=True` WITHOUT double-applying `terminal_keep_prob`!
+        raw_root_fin, sw_f, sh_f, pkg_f = ir.ac_forest_to_raw_tree(s6_final)
+        raw_root_0, sw_0, sh_0, pkg_0 = ir.ac_forest_to_raw_tree(s0)
+        legacy_snaps = [
+            ir.RawUiSnapshot(
+                source="android_control",
+                episode_id="ac_legacy_0",
+                step_idx=0,
+                goal="Turn on Wi-Fi",
+                screen_w=sw_0,
+                screen_h=sh_0,
+                act_short="Settings",
+                pkg=pkg_0,
+                raw_tree=ir.raw_xml_node_to_dict(raw_root_0),
+                gt_action_raw={"action_type": "click", "x": 150, "y": 300},
+                metadata={"must_not_complete": True},
+            ),
+            ir.RawUiSnapshot(
+                source="android_control",
+                episode_id="ac_legacy_0",
+                step_idx=2,
+                goal="Turn on Wi-Fi",
+                screen_w=sw_f,
+                screen_h=sh_f,
+                act_short="Settings",
+                pkg=pkg_f,
+                raw_tree=ir.raw_xml_node_to_dict(raw_root_fin),
+                gt_action_raw={"action": "terminate", "status": "done"},
+                metadata={"must_not_complete": False, "is_terminal": True},
+            ),
+            ir.RawUiSnapshot(
+                source="android_control",
+                episode_id="ac_legacy_0_inf",
+                step_idx=0,
+                goal="Open missing app",
+                screen_w=sw_0,
+                screen_h=sh_0,
+                act_short="Settings",
+                pkg=pkg_0,
+                raw_tree=ir.raw_xml_node_to_dict(raw_root_0),
+                gt_action_raw={"action": "terminate", "status": "fail"},
+                metadata={"is_infeasible": True, "must_not_complete": True},
+            ),
+        ]
+        leg_items = bmg.render_t3a_gxml_items_from_snapshots(
+            legacy_snaps, summary_prob=0.0, terminal_keep_prob=0.0, infeasible_prob=0.0
+        )
+        leg_subs = [it["subtype"] for it in leg_items]
+        self.assertEqual(sorted(leg_subs), ["t3a_click", "t3a_complete", "t3a_infeasible"])
+        # Even legacy `_inf` episode gets stripped base group_key!
+        self.assertTrue(all(it["group_key"] == "ac_legacy_0" for it in leg_items))
+
+    def test_when2call_dedup_prompt_fp_tools_and_contradiction_resolution(self) -> None:
+        guards = self._empty_guards()
+        tool_a = json.dumps(
+            {
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {"type": "dict", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            }
+        )
+        tool_b = json.dumps(
+            {
+                "name": "book_flight",
+                "description": "Book flight",
+                "parameters": {"type": "dict", "properties": {"dest": {"type": "string"}}, "required": ["dest"]},
+            }
+        )
+        pref_call = {
+            "tools": [tool_a],
+            "messages": [{"role": "user", "content": "What is the weather in Tokyo?"}],
+            "chosen_response": {
+                "role": "assistant",
+                "content": '<TOOLCALL>[{"name": "get_weather", "arguments": {"city": "Tokyo"}}]</TOOLCALL>',
+            },
+            "rejected_response": {
+                "role": "assistant",
+                "content": "Which Tokyo do you mean?",
+            },
+        }
+        sft_clarify_same_tools = {
+            "tools": [tool_a],
+            "messages": [
+                {"role": "user", "content": "What is the weather in Tokyo?"},
+                {"role": "assistant", "content": "Could you clarify whether you mean today or tomorrow?"},
+            ],
+        }
+        sft_abstain_diff_tools = {
+            "tools": [tool_b],
+            "messages": [
+                {"role": "user", "content": "What is the weather in Tokyo?"},
+                {"role": "assistant", "content": "Sorry, I have no weather tool available."},
+            ],
+        }
+        it_pref = bmg.convert_when2call_row(pref_call, "pref_1", guards, is_pref=True)
+        it_sft_same = bmg.convert_when2call_row(sft_clarify_same_tools, "sft_1", guards, is_pref=False)
+        it_sft_diff = bmg.convert_when2call_row(sft_abstain_diff_tools, "sft_2", guards, is_pref=False)
+        self.assertIsNotNone(it_pref)
+        self.assertIsNotNone(it_sft_same)
+        self.assertIsNotNone(it_sft_diff)
+
+        # Identical (prompt, tools) MUST share dedup_key even when `beh` differs (`call` vs `clarify`)
+        self.assertEqual(it_pref["dedup_key"], it_sft_same["dedup_key"])
+        # Same prompt text with DIFFERENT tools MUST have distinct dedup_key AND distinct _prompt_fingerprint!
+        self.assertNotEqual(it_pref["dedup_key"], it_sft_diff["dedup_key"])
+        self.assertNotEqual(
+            bmg._prompt_fingerprint(it_pref["sft"], is_sft=True),
+            bmg._prompt_fingerprint(it_sft_diff["sft"], is_sft=True),
+        )
+        # SFT and RL fingerprints for the same (prompt, tools) match identically
+        self.assertEqual(
+            bmg._prompt_fingerprint(it_pref["sft"], is_sft=True),
+            bmg._prompt_fingerprint(it_pref["rl"][0], is_sft=False),
+        )
+
+        # Simulate legacy cached shard where sft & pref had different old dedup_keys (and sft came first):
+        # assembly MUST resolve the conflict in favor of `pref` with zero contradictory labels!
+        # Include 1 extra call item so 2 calls : 1 abstain fits the 68/32 Bucket 1 balance cap cleanly.
+        pref_call_extra = {
+            "tools": [tool_a],
+            "messages": [{"role": "user", "content": "What is the weather in Osaka?"}],
+            "chosen_response": {
+                "role": "assistant",
+                "content": '<TOOLCALL>[{"name": "get_weather", "arguments": {"city": "Osaka"}}]</TOOLCALL>',
+            },
+            "rejected_response": {"role": "assistant", "content": "Sorry cannot."},
+        }
+        it_pref_extra = bmg.convert_when2call_row(pref_call_extra, "pref_2", guards, is_pref=True)
+        self.assertIsNotNone(it_pref_extra)
+        it_sft_cached = dict(it_sft_same, dedup_key="legacy_sft_dk")
+        it_pref_cached = dict(it_pref, dedup_key="legacy_pref_dk")
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            audit = bmg.assemble_miles_global_datasets(
+                [it_sft_cached, it_pref_cached, it_pref_extra, it_sft_diff],
+                out_dir,
+                ratios={"tool_call": 1.0, "multi_turn": 0.0, "android_t3a": 0.0},
+                val_ratio=0.05,
+                seed=7,
+            )
+            self.assertEqual(audit["counts"]["when2call_conflict_deduped"], 1)
+            all_sft_rows = bmg._read_jsonl(out_dir / "sft_train.jsonl") + bmg._read_jsonl(out_dir / "sft_val.jsonl")
+            tokyo_rows = [
+                r for r in all_sft_rows if any("Tokyo" in str(m.get("content") or "") for m in r["messages"])
+            ]
+            # Both distinct-tools Tokyo rows survive (2 rows), and the tool_a row is the `pref` call (NOT `clarify`)!
+            self.assertEqual(len(tokyo_rows), 2)
+            self.assertEqual({r["metadata"]["subtype"] for r in tokyo_rows}, {"when2call_call", "when2call_abstain"})
+
+    def test_inf_split_grouping_apigen_32k_cap_and_manifest_eval_verified(self) -> None:
+        import audit_commander_dataset as audit_mod
+        import raw_ui_ir as ir
+
+        # 1. APIGen-MT > 32,000 serialized chars MUST be dropped in convert_apigen_mt_row
+        guards = self._empty_guards()
+        tools_str = json.dumps(
+            [{"name": "get_order", "description": "Get order", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}]
+        )
+        huge_obs = json.dumps({"payload": "x" * 33000})
+        row_huge = {
+            "system": "# Retail Policy",
+            "tools": tools_str,
+            "conversations": [
+                {"from": "human", "value": "Check order #W12345"},
+                {"from": "function_call", "value": '{"name": "get_order", "arguments": {"id": "#W12345"}}'},
+                {"from": "observation", "value": huge_obs},
+                {"from": "gpt", "value": "Checked your order details."},
+            ],
+        }
+        self.assertIsNone(bmg.convert_apigen_mt_row(row_huge, 99, guards))
+
+        # 2. Base episode `ac_s00_eXXXX` and legacy `ac_s00_eXXXX_inf` MUST stay in the same split (0 base-ep leak)
+        #    AND cached oversized apigen_mt is filtered during assembly
+        #    AND manifest records eval_verified + fidelity rates + fixed t3a_infeasible_pct / t3a_click_alts_coverage_pct!
+        items: List[Dict[str, Any]] = []
+        cached_huge_apigen = {
+            "bucket": "multi_turn",
+            "source": "apigen_mt",
+            "subtype": "apigen_mt_retail",
+            "group_key": "apigen_mt_huge",
+            "dedup_key": "dk_apigen_huge",
+            "sft": {
+                "messages": [
+                    {"role": "system", "content": "Policy"},
+                    {"role": "user", "content": "Check huge order"},
+                    {"role": "assistant", "content": "A" * 33000},
+                ],
+                "metadata": {"bucket": "multi_turn", "source": "apigen_mt", "subtype": "apigen_mt_retail", "group_key": "apigen_mt_huge", "tools": None},
+            },
+            "rl": [],
+        }
+        items.append(cached_huge_apigen)
+
+        for i in range(40):
+            ep = f"ac_s00_e{i:04d}"
+            gxml_ui = f"<header>\n[0]Back|[1]Wi-Fi {i}\n<list scroll>\n<c>[2]Item {i}|[3]More {i}</c>"
+            # Base click item (group_key=ep)
+            u_click = t3a.build_t3a_action_prompt(goal=f"Tap Wi-Fi {i}", history=[], ui_elements_description=gxml_ui)
+            it_click = bmg._package_t3a_gxml_step_item(
+                prompt=u_click,
+                response='Reason: Tap Wi-Fi.\nAction: {"action_type": "click", "index": 1}',
+                label={"action_type": "click", "index": 1},
+                valid_indices=[0, 1, 2, 3],
+                index_labels={"0": "Back", "1": f"Wi-Fi {i}", "2": f"Item {i}", "3": f"More {i}"},
+                must_not_complete=True,
+                subtype="t3a_click",
+                group_key=ep,
+                pkg="com.android.settings",
+                dedup_key=f"dk_click_{i}",
+                schema_version="gxml_v2",
+                pruner_hash=ir.compute_pruner_hash(),
+                prompt_hash=t3a.get_t3a_prompt_hash(),
+                est_tokens=ir.est_tok(gxml_ui),
+                task_type="android_t3a",
+                acceptable_alts=[{"action_type": "click", "index": 2}],
+            )
+            self.assertIsNotNone(it_click)
+            # Verify trailing newline parity with run_androidworld_eval.py
+            self.assertTrue(it_click["sft"]["messages"][0]["content"].endswith("Your Answer:\n"))
+            items.append(it_click)
+
+            # Paired legacy `_inf` item on SAME episode (`group_key=f"{ep}_inf"`)
+            if i < 20:
+                synth = t3a.synthesize_t3a_infeasible_from_ui_desc(gxml_ui, rng=random.Random(i + 100), variant=i)
+                self.assertIsNotNone(synth)
+                u_inf, a_inf, lbl_inf, _ = synth
+                it_inf = bmg._package_t3a_gxml_step_item(
+                    prompt=u_inf,
+                    response=a_inf,
+                    label=lbl_inf,
+                    valid_indices=[0, 1, 2, 3],
+                    index_labels={"0": "Back", "1": f"Wi-Fi {i}", "2": f"Item {i}", "3": f"More {i}"},
+                    must_not_complete=True,
+                    subtype="t3a_infeasible",
+                    group_key=f"{ep}_inf",
+                    pkg="com.android.settings",
+                    dedup_key=f"dk_inf_{i}",
+                    schema_version="gxml_v2",
+                    pruner_hash=ir.compute_pruner_hash(),
+                    prompt_hash=t3a.get_t3a_prompt_hash(),
+                    est_tokens=ir.est_tok(gxml_ui),
+                    task_type="android_t3a",
+                    infeasible_pool_version="v2",
+                )
+                self.assertIsNotNone(it_inf)
+                items.append(it_inf)
+
+        sample_tel = {"raw_non_wait_steps": 100, "mapped_steps": 88, "target_drop_rate": 0.12}
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            # Default: eval_verified=False
+            audit = bmg.assemble_miles_global_datasets(
+                items,
+                out_dir,
+                ratios={"tool_call": 0.0, "multi_turn": 0.0, "android_gxml": 1.0},
+                val_ratio=0.25,
+                seed=42,
+                gui_format="t3a_gxml_v2",
+                dataset_version="miles_global_v3",
+                render_telemetry=sample_tel,
+            )
+            self.assertEqual(audit["counts"]["apigen_oversized_filtered"], 1)
+            # Fixed telemetry: t3a_infeasible_pct & t3a_click_alts_coverage_pct match gxml_* on t3a_gxml_v2!
+            self.assertGreater(audit["health_metrics"]["t3a_click_alts_coverage_pct"], 0.0)
+            self.assertEqual(
+                audit["health_metrics"]["t3a_click_alts_coverage_pct"],
+                audit["health_metrics"]["gxml_click_alts_coverage_pct"],
+            )
+            self.assertEqual(
+                audit["health_metrics"]["t3a_infeasible_pct"],
+                audit["health_metrics"]["gxml_infeasible_pct"],
+            )
+            mf_unverified = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertFalse(mf_unverified["eval_verified"])
+            self.assertIsNone(mf_unverified["eval_verified_report"])
+            self.assertIsNone(mf_unverified["eval_verified_pruner_hash"])
+            self.assertEqual(mf_unverified["target_drop_rate"], 0.12)
+            self.assertEqual(mf_unverified["ellipsis_truncation_rate"], 0.0)
+            self.assertEqual(mf_unverified["cap_hit_rate"], 0.0)
+            self.assertEqual(mf_unverified["cjk_leak_rate"], 0.0)
+
+            # Audit passes normally (zero base-episode `_inf` leak!), fails with require_eval_verified=True
+            rep_ok = audit_mod.audit_miles_v3_dir(out_dir, expected_schema="gxml_v2")
+            self.assertTrue(rep_ok["passed"], f"issues={rep_ok.get('issue_samples')}")
+            self.assertEqual(rep_ok["zero_overlap_gates"]["train_val_base_episode_inf_overlap"], 0)
+            self.assertEqual(rep_ok["target_drop_rate"], 0.12)
+
+            rep_req = audit_mod.audit_miles_v3_dir(out_dir, expected_schema="gxml_v2", require_eval_verified=True)
+            self.assertFalse(rep_req["passed"])
+            self.assertIn("manifest_not_eval_verified", rep_req["issues"])
+
+            # With eval_verified_report -> eval_verified=True & passes require_eval_verified=True!
+            bmg.assemble_miles_global_datasets(
+                items,
+                out_dir,
+                ratios={"tool_call": 0.0, "multi_turn": 0.0, "android_gxml": 1.0},
+                val_ratio=0.25,
+                seed=42,
+                gui_format="t3a_gxml_v2",
+                dataset_version="miles_global_v3",
+                eval_verified_report="bench/global_eval/results/aw_verify.json",
+                render_telemetry=sample_tel,
+            )
+            mf_ver = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(mf_ver["eval_verified"])
+            self.assertEqual(mf_ver["eval_verified_report"], "bench/global_eval/results/aw_verify.json")
+            self.assertEqual(mf_ver["eval_verified_pruner_hash"], mf_ver["pruner_hash"])
+            rep_ver = audit_mod.audit_miles_v3_dir(out_dir, expected_schema="gxml_v2", require_eval_verified=True)
+            self.assertTrue(rep_ver["passed"], f"issues={rep_ver.get('issue_samples')}")
+
+    def test_force_ac_ir_only_forces_android_control_not_bucket12(self) -> None:
+        from unittest import mock
+        import raw_ui_ir as ir
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            reuse_dir = td_path / "reuse_shards"
+            reuse_dir.mkdir()
+            out_dir = td_path / "out_v3"
+            ir_dir = td_path / "ir_v2"
+
+            # Populate minimal cached Bucket 1/2 shards in reuse_dir
+            b1_item = {
+                "bucket": "tool_call",
+                "source": "toolace",
+                "subtype": "toolace_single",
+                "group_key": "ta_0",
+                "dedup_key": "dk_ta_0",
+                "sft": {
+                    "messages": [{"role": "user", "content": "Call toolace"}, {"role": "assistant", "content": "Done"}],
+                    "metadata": {"bucket": "tool_call", "source": "toolace", "subtype": "toolace_single", "group_key": "ta_0", "tools": None},
+                },
+                "rl": [
+                    {
+                        "prompt": [{"role": "user", "content": "Call toolace"}],
+                        "label": {"expected_behavior": "direct", "tool_calls": []},
+                        "metadata": {"task_type": "tool_call", "bucket": "tool_call", "source": "toolace", "subtype": "toolace_single", "group_key": "ta_0", "tools": None},
+                    }
+                ],
+            }
+            w2c_item = {
+                "bucket": "tool_call",
+                "source": "when2call",
+                "subtype": "when2call_clarify",
+                "group_key": "w2c_pref_0",
+                "dedup_key": "dk_w2c_0",
+                "sft": {
+                    "messages": [{"role": "user", "content": "Clarify me"}, {"role": "assistant", "content": "Which option?"}],
+                    "metadata": {"bucket": "tool_call", "source": "when2call", "subtype": "when2call_clarify", "group_key": "w2c_pref_0", "tools": None},
+                },
+                "rl": [
+                    {
+                        "prompt": [{"role": "user", "content": "Clarify me"}],
+                        "label": {"expected_behavior": "clarify", "tool_calls": []},
+                        "metadata": {"task_type": "tool_call", "bucket": "tool_call", "source": "when2call", "subtype": "when2call_clarify", "group_key": "w2c_pref_0", "tools": None},
+                    }
+                ],
+                "dpo": [
+                    {
+                        "prompt": [{"role": "user", "content": "Clarify me"}],
+                        "chosen": [{"role": "assistant", "content": "Which option?"}],
+                        "rejected": [{"role": "assistant", "content": "Bad guess."}],
+                        "metadata": {"task_type": "tool_call", "bucket": "tool_call", "source": "when2call", "group_key": "w2c_pref_0", "tools": None},
+                    }
+                ],
+            }
+            api_item = {
+                "bucket": "multi_turn",
+                "source": "apigen_mt",
+                "subtype": "apigen_mt_retail",
+                "group_key": "api_0",
+                "dedup_key": "dk_api_0",
+                "sft": {
+                    "messages": [{"role": "user", "content": "Retail query"}, {"role": "assistant", "content": "Retail reply"}],
+                    "metadata": {"bucket": "multi_turn", "source": "apigen_mt", "subtype": "apigen_mt_retail", "group_key": "api_0", "tools": None},
+                },
+                "rl": [
+                    {
+                        "prompt": [{"role": "user", "content": "Retail query"}],
+                        "label": {"expected_behavior": "direct", "tool_calls": []},
+                        "metadata": {"task_type": "tool_call", "bucket": "multi_turn", "source": "apigen_mt", "subtype": "apigen_mt_retail", "group_key": "api_0", "tools": None},
+                    }
+                ],
+            }
+            bmg._atomic_write_jsonl(reuse_dir / "toolace.jsonl", [b1_item])
+            bmg._atomic_write_jsonl(reuse_dir / "when2call.jsonl", [w2c_item])
+            bmg._atomic_write_jsonl(reuse_dir / "apigen_mt.jsonl", [api_item])
+
+            seen_ac_force: List[bool] = []
+
+            def _fake_fetch_ac(shard_id: int, shard_dir: Path, raw_ir_dir: Path, **kwargs: Any) -> Path:
+                seen_ac_force.append(bool(kwargs.get("force")))
+                out_p = shard_dir / f"ac_gxml_{shard_id:02d}.jsonl"
+                tel_p = shard_dir / f"ac_gxml_{shard_id:02d}.telemetry.json"
+                gxml_ui = "<header>\n[0]Back|[1]Wi-Fi\n<list scroll>\n<c>[2]Net|[3]More</c>"
+                it = bmg._package_t3a_gxml_step_item(
+                    prompt=t3a.build_t3a_action_prompt(goal="Open Wi-Fi", history=[], ui_elements_description=gxml_ui),
+                    response='Reason: Tap Wi-Fi.\nAction: {"action_type": "click", "index": 1}',
+                    label={"action_type": "click", "index": 1},
+                    valid_indices=[0, 1, 2, 3],
+                    index_labels={"0": "Back", "1": "Wi-Fi", "2": "Net", "3": "More"},
+                    must_not_complete=True,
+                    subtype="t3a_click",
+                    group_key="ac_s00_e0000",
+                    pkg="com.android.settings",
+                    dedup_key="dk_ac_0",
+                    schema_version="gxml_v2",
+                    pruner_hash=ir.compute_pruner_hash(),
+                    prompt_hash=t3a.get_t3a_prompt_hash(),
+                    est_tokens=ir.est_tok(gxml_ui),
+                )
+                bmg._atomic_write_jsonl(out_p, [it])
+                tel_p.write_text(
+                    json.dumps(
+                        {
+                            "raw_non_wait_steps": 10,
+                            "eligible_non_noop_steps": 9,
+                            "mapped_steps": 8,
+                            "target_drop_rate": 0.2,
+                            "non_noop_target_drop_rate": 0.1111,
+                            "pruner_hash": ir.compute_pruner_hash(),
+                            "ui_format": "t3a_gxml_v2",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return out_p
+
+            import contextlib
+            import io
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.object(bmg, "fetch_android_control_gxml_shard", side_effect=_fake_fetch_ac),
+                mock.patch.object(bmg, "fetch_and_clean_toolace", side_effect=AssertionError("must reuse toolace")),
+                mock.patch.object(bmg, "fetch_and_clean_when2call", side_effect=AssertionError("must reuse when2call")),
+                mock.patch.object(bmg, "fetch_and_clean_apigen_mt", side_effect=AssertionError("must reuse apigen_mt")),
+            ):
+                rc = bmg.main(
+                    [
+                        "--version",
+                        "v3",
+                        "--out-dir",
+                        str(out_dir),
+                        "--raw-ir-dir",
+                        str(ir_dir),
+                        "--reuse-shards-dir",
+                        str(reuse_dir),
+                        "--no-include-toucan",
+                        "--ac-shards",
+                        "0",
+                        "--force-ac-ir",
+                        "--eval-verified-report",
+                        "bench/global_eval/results/aw_single_var.json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_ac_force, [True])
+            mf = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(mf["eval_verified"])
+            self.assertEqual(mf["eval_verified_report"], "bench/global_eval/results/aw_single_var.json")
+            self.assertEqual(mf["eval_verified_pruner_hash"], ir.compute_pruner_hash())
+            self.assertEqual(mf["target_drop_rate"], 0.2)
 
 
 if __name__ == "__main__":

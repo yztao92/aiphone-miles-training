@@ -68,27 +68,78 @@ def is_forbidden_commit_text(text: str) -> bool:
 
 def has_template_think(text: str) -> bool:
     s = text or ""
-    if "<think>" not in s:
+    if "<think>" not in s and "</think>" not in s:
         return False
     return any(p in s for p in TEMPLATE_THINK_PATTERNS)
 
 
-def _strip_think_checked(raw: str) -> Tuple[Optional[str], float, Optional[str]]:
+def _strip_think_checked(raw: str, max_think_chars: int = 1200, long_think_penalty: float = 0.10) -> Tuple[Optional[str], float, Optional[str]]:
     """
-    Validates `<think>...</think>` pairing.
+    Validates `<think>...</think>` pairing (including prompt-prefilled `<think>` where the
+    completion starts with reasoning and closes with `</think>`, as in LFM2.5-QAD / Inkling)
+    and strips Inkling's `<|content_model_end_sampling|>` / `<|content_thinking|>` wrappers.
     Returns `(clean_text_or_None, think_penalty, error_reason_or_None)`.
     """
-    s = str(raw or "").strip()
+    s = str(raw or "").replace("<|content_model_end_sampling|>", "").strip()
+    penalty = 0.0
+
+    # Inkling native thinking block: `<|message_model|><|content_thinking|>...<|end_message|>`
+    if "<|content_thinking|>" in s:
+        if "<|end_message|>" not in s.split("<|content_thinking|>", 1)[1]:
+            return None, 0.0, "unclosed_think"
+        think_parts = re.findall(
+            r"(?:<\|message_model\|>)?<\|content_thinking\|>(.*?)<\|end_message\|>",
+            s,
+            flags=re.DOTALL,
+        )
+        think_body = "\n".join(p.strip() for p in think_parts).strip()
+        if len(think_body) > max_think_chars:
+            penalty += long_think_penalty
+        if any(p in think_body for p in TEMPLATE_THINK_PATTERNS):
+            penalty += 0.15
+        s = re.sub(
+            r"(?:<\|message_model\|>)?<\|content_thinking\|>.*?<\|end_message\|>",
+            "",
+            s,
+            flags=re.DOTALL,
+        ).strip()
+
+    # Prompt-prefilled `<think>` (completion begins inside think block and closes with `</think>`)
+    if "</think>" in s and ("<think>" not in s or s.index("</think>") < s.index("<think>")):
+        prefix, rest = s.split("</think>", 1)
+        think_body = prefix.strip()
+        if len(think_body) > max_think_chars:
+            penalty += long_think_penalty
+        if any(p in think_body for p in TEMPLATE_THINK_PATTERNS):
+            penalty += 0.15
+        s = rest.strip()
+
     if "<think>" in s and "</think>" not in s:
         return None, 0.0, "unclosed_think"
-    penalty = 0.0
     if "<think>" in s and "</think>" in s:
-        think_body = s.split("<think>", 1)[1].split("</think>", 1)[0].strip()
-        if len(think_body) > 1200:
-            penalty += 0.10
-        if has_template_think(s):
+        if s.rfind("<think>") > s.rfind("</think>"):
+            return None, 0.0, "unclosed_think"
+        think_parts = re.findall(r"<think>(.*?)</think>", s, flags=re.DOTALL)
+        think_body = "\n".join(p.strip() for p in think_parts).strip()
+        if len(think_body) > max_think_chars:
+            penalty += long_think_penalty
+        if any(p in think_body for p in TEMPLATE_THINK_PATTERNS):
             penalty += 0.15
         s = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL).strip()
+
+    if "</think>" in s:
+        s = s.rsplit("</think>", 1)[-1].strip()
+
+    # Unwrap Inkling text envelope when not a tool-invocation block
+    if "<|content_text|>" in s and "<|content_invoke_tool_json|>" not in s:
+        text_parts = re.findall(
+            r"(?:<\|message_model\|>)?<\|content_text\|>(.*?)(?:<\|end_message\|>|$)",
+            s,
+            flags=re.DOTALL,
+        )
+        if text_parts:
+            s = "\n".join(p.strip() for p in text_parts if p.strip()).strip()
+
     return s, penalty, None
 
 
@@ -191,50 +242,75 @@ def _attr_chain_name(node: ast.AST) -> str:
     return ""
 
 
-def parse_python_tool_calls(text: str) -> List[Dict[str, Any]]:
-    """
-    Parses Python-style function calls such as `[func1(a=1, b="x"), func2()]`
-    (used by ToolACE raw conversations and some model outputs).
-    Handles function names with spaces/hyphens by normalizing before AST parse.
-    """
-    s = (text or "").strip()
-    if not s or "(" not in s:
-        return []
-    # Strip markdown fences
-    s = re.sub(r"^```(?:python|json)?\s*", "", s)
-    s = re.sub(r"\s*```$", "", s).strip()
+def _split_top_level_commas(text: str) -> List[str]:
+    """Splits a comma-separated sequence at depth 0 outside quotes and brackets."""
+    parts: List[str] = []
+    depth = 0
+    in_q: Optional[str] = None
+    esc = False
+    start = 0
+    for i, ch in enumerate(text):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_q:
+            esc = True
+            continue
+        if in_q:
+            if ch == in_q:
+                in_q = None
+            continue
+        if ch in ("'", '"'):
+            in_q = ch
+        elif ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            part = text[start:i].strip()
+            if part:
+                parts.append(part)
+            start = i + 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
-    # Try standard Python AST parse directly first
-    calls: List[Dict[str, Any]] = []
+
+def _parse_python_call_kwargs(arg_str: str) -> Optional[Dict[str, Any]]:
+    """
+    Parses Python-style keyword arguments `k1=v1, k2=v2`, safely handling reserved
+    Python keyword parameter names (`from=`, `class=`, `in=`, `global=`, `lambda=`, etc.)
+    and hyphenated parameter names. Returns `None` if malformed.
+    """
+    s = (arg_str or "").strip()
+    if not s:
+        return {}
+
+    # Fast path: valid Python syntax with no reserved-keyword param names
     try:
-        tree = ast.parse(s, mode="eval")
-        body = tree.body
-        nodes = body.elts if isinstance(body, (ast.List, ast.Tuple)) else [body]
-        for n in nodes:
-            if isinstance(n, ast.Call):
-                fn = _attr_chain_name(n.func)
-                if not fn:
-                    continue
-                args: Dict[str, Any] = {}
-                for kw in n.keywords:
-                    if kw.arg is not None:
-                        args[kw.arg] = _ast_node_to_python(kw.value)
-                calls.append({"name": fn, "arguments": args})
-        if calls:
-            return calls
+        fake_tree = ast.parse(f"__fn__({s})", mode="eval")
+        call_node = fake_tree.body
+        if isinstance(call_node, ast.Call) and not call_node.args:
+            return {
+                kw.arg: _ast_node_to_python(kw.value)
+                for kw in call_node.keywords
+                if kw.arg is not None
+            }
     except Exception:
         pass
 
-    # Fallback for ToolACE names with spaces or slashes like `[Market Trends API(country="us")]`
-    if s.startswith("[") and s.endswith("]"):
-        inner = s[1:-1].strip()
-        # Split top-level calls outside parentheses/quotes
-        parts: List[str] = []
+    # Fallback: split top-level `key=value` pairs and parse each value individually
+    args: Dict[str, Any] = {}
+    items = _split_top_level_commas(s)
+    if not items:
+        return None
+    for item in items:
+        eq_idx = -1
         depth = 0
         in_q: Optional[str] = None
         esc = False
-        start = 0
-        for i, ch in enumerate(inner):
+        for i, ch in enumerate(item):
             if esc:
                 esc = False
                 continue
@@ -251,29 +327,82 @@ def parse_python_tool_calls(text: str) -> List[Dict[str, Any]]:
                 depth += 1
             elif ch in (")", "]", "}"):
                 depth = max(0, depth - 1)
-            elif ch == "," and depth == 0:
-                parts.append(inner[start:i].strip())
-                start = i + 1
-        tail = inner[start:].strip()
-        if tail:
-            parts.append(tail)
-
-        for part in parts:
-            idx_lp = part.find("(")
-            if idx_lp <= 0 or not part.endswith(")"):
-                continue
-            fn_name = part[:idx_lp].strip()
-            arg_str = part[idx_lp + 1 : -1].strip()
-            if not fn_name:
-                continue
+            elif ch == "=" and depth == 0:
+                eq_idx = i
+                break
+        if eq_idx <= 0:
+            return None
+        key = item[:eq_idx].strip()
+        val_str = item[eq_idx + 1 :].strip()
+        if not key or not val_str or any(c in key for c in (" ", "\t", "\n", "(", ")", "[", "]", "{", "}", "'", '"')):
+            return None
+        try:
+            val_tree = ast.parse(val_str, mode="eval")
+            args[key] = _ast_node_to_python(val_tree.body)
+        except Exception:
             try:
-                fake_tree = ast.parse(f"__fn__({arg_str})", mode="eval")
-                call_node = fake_tree.body
-                if isinstance(call_node, ast.Call):
-                    args = {kw.arg: _ast_node_to_python(kw.value) for kw in call_node.keywords if kw.arg is not None}
-                    calls.append({"name": fn_name, "arguments": args})
+                args[key] = json.loads(val_str)
             except Exception:
-                continue
+                return None
+    return args
+
+
+def parse_python_tool_calls(text: str) -> List[Dict[str, Any]]:
+    """
+    Parses Python-style function calls such as `[func1(a=1, b="x"), func2()]`
+    (used by ToolACE raw conversations and LFM2/LFM2.5 model outputs).
+    Handles function names with spaces/hyphens and reserved Python keyword parameter names
+    (`from=`, `class=`, `in=`, `global=`, `lambda=`, etc.).
+    """
+    s = (text or "").strip()
+    if not s or "(" not in s:
+        return []
+    # Strip markdown fences
+    s = re.sub(r"^```(?:python|json)?\s*", "", s)
+    s = re.sub(r"\s*```$", "", s).strip()
+
+    # Try standard Python AST parse directly first — only accept if ALL list elements parsed as calls
+    try:
+        tree = ast.parse(s, mode="eval")
+        body = tree.body
+        nodes = body.elts if isinstance(body, (ast.List, ast.Tuple)) else [body]
+        calls: List[Dict[str, Any]] = []
+        for n in nodes:
+            if isinstance(n, ast.Call):
+                fn = _attr_chain_name(n.func)
+                if not fn:
+                    continue
+                args: Dict[str, Any] = {}
+                for kw in n.keywords:
+                    if kw.arg is not None:
+                        args[kw.arg] = _ast_node_to_python(kw.value)
+                calls.append({"name": fn, "arguments": args})
+        if calls and len(calls) == len(nodes):
+            return calls
+    except Exception:
+        pass
+
+    # Fallback for hyphenated/spaced/slashed names AND reserved Python keyword parameter names
+    calls = []
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+    elif s.endswith(")"):
+        inner = s
+    else:
+        return []
+
+    parts = _split_top_level_commas(inner)
+    for part in parts:
+        idx_lp = part.find("(")
+        if idx_lp <= 0 or not part.endswith(")"):
+            continue
+        fn_name = part[:idx_lp].strip()
+        arg_str = part[idx_lp + 1 : -1].strip()
+        if not fn_name:
+            continue
+        parsed_args = _parse_python_call_kwargs(arg_str)
+        if parsed_args is not None:
+            calls.append({"name": fn_name, "arguments": parsed_args})
     return calls
 
 
@@ -285,7 +414,12 @@ def _normalize_single_call_dict(obj: Any) -> Optional[Dict[str, Any]]:
     name = obj.get("name")
     if not isinstance(name, str) or not name.strip():
         return None
-    raw_args = obj.get("arguments", obj.get("parameters", {}))
+    if "arguments" in obj:
+        raw_args = obj["arguments"]
+    elif "args" in obj:
+        raw_args = obj["args"]
+    else:
+        raw_args = obj.get("parameters", {})
     if isinstance(raw_args, str):
         try:
             raw_args = json.loads(raw_args) if raw_args.strip() else {}
@@ -298,13 +432,90 @@ def _normalize_single_call_dict(obj: Any) -> Optional[Dict[str, Any]]:
     return {"name": name.strip(), "arguments": raw_args}
 
 
+_INT_LITERAL_RE = re.compile(r"^-?(?:0|[1-9]\d*)$")
+_FLOAT_LITERAL_RE = re.compile(r"^-?(?:0|[1-9]\d*)\.\d+$")
+
+
+def _parse_xml_param_value(raw_val: str) -> Any:
+    """Parses a Qwen3.5 `<parameter=k>...</parameter>` body into a typed Python value."""
+    val = raw_val
+    if val.startswith("\r\n"):
+        val = val[2:]
+    elif val.startswith("\n"):
+        val = val[1:]
+    if val.endswith("\r\n"):
+        val = val[:-2]
+    elif val.endswith("\n"):
+        val = val[:-1]
+
+    stripped = val.strip()
+    if stripped == "":
+        return ""
+    if stripped in ("true", "True"):
+        return True
+    if stripped in ("false", "False"):
+        return False
+    if stripped in ("null", "None"):
+        return None
+    if stripped[0] in ("[", "{"):
+        try:
+            return json.loads(stripped)
+        except Exception:
+            try:
+                return ast.literal_eval(stripped)
+            except Exception:
+                return val
+    if _INT_LITERAL_RE.fullmatch(stripped):
+        return int(stripped)
+    if _FLOAT_LITERAL_RE.fullmatch(stripped) and not stripped.endswith("0"):
+        return float(stripped)
+    return val
+
+
+def _parse_qwen_xml_tool_calls(blk: str) -> List[Dict[str, Any]]:
+    """
+    Parses Qwen3.5 native XML tool calls:
+      `<function=NAME><parameter=KEY>VAL</parameter>...</function>`
+    Rejects truncated functions with unclosed `<parameter=` tags.
+    """
+    out: List[Dict[str, Any]] = []
+    fn_matches = list(re.finditer(r"<function=([^>\r\n]+)>(.*?)</function>", blk, flags=re.DOTALL))
+    for fm in fn_matches:
+        fn_name = fm.group(1).strip()
+        fn_body = fm.group(2)
+        if not fn_name:
+            continue
+        # Reject truncated parameter tags inside the function body
+        remainder = re.sub(r"<parameter=([^>\r\n]+)>(.*?)</parameter>", "", fn_body, flags=re.DOTALL)
+        if "<parameter=" in remainder or "</parameter>" in remainder:
+            continue
+        args: Dict[str, Any] = {}
+        for pm in re.finditer(r"<parameter=([^>\r\n]+)>(.*?)</parameter>", fn_body, flags=re.DOTALL):
+            k = pm.group(1).strip()
+            if k:
+                args[k] = _parse_xml_param_value(pm.group(2))
+        out.append({"name": fn_name, "arguments": args})
+    return out
+
+
+_STRAY_TOOL_TAG_RE = re.compile(
+    r"<\|tool_call_start\|>|<\|tool_call_end\|>|<tool_call>|</tool_call>|<\|content_invoke_tool_json\|>|<function\s*=",
+    re.IGNORECASE,
+)
+
+
+def _has_stray_tool_call_tag(text: str) -> bool:
+    return bool(_STRAY_TOOL_TAG_RE.search(text or ""))
+
+
 def extract_tool_calls_from_response(response_text: str) -> List[Dict[str, Any]]:
     """
     Extracts structured tool calls from an LLM generation across standard formats:
-      1. `<|tool_call_start|>...<|tool_call_end|>` blocks (LiquidAI LFM2.5 native format)
-      2. `<tool_call>{...}</tool_call>` blocks (Qwen3 / Qwen3.5 / Hermes / Miles default)
-      3. Raw JSON object `{"name": ..., "arguments": {...}}` or JSON list `[...]`
-      4. Python-style `[func(arg=val), ...]`
+      1. `<|tool_call_start|>...<|tool_call_end|>` blocks (LiquidAI LFM2 / LFM2.5 native format)
+      2. `<tool_call>...</tool_call>` blocks (Qwen3.5 XML `<function=...><parameter=...>` OR Hermes JSON OR Python-style)
+      3. `<|content_invoke_tool_json|>...<|end_message|>` blocks (Inkling-2 native JSON with `"args"`)
+      4. Raw JSON object `{"name": ..., "arguments"|"args": {...}}` or JSON list `[...]`
+      5. Python-style `[func(arg=val), ...]`
     """
     s = (response_text or "").strip()
     if not s:
@@ -312,7 +523,7 @@ def extract_tool_calls_from_response(response_text: str) -> List[Dict[str, Any]]
 
     calls: List[Dict[str, Any]] = []
 
-    # 1. Explicit LFM2.5 `<|tool_call_start|>...<|tool_call_end|>` blocks
+    # 1. Explicit LFM2 / LFM2.5 `<|tool_call_start|>...<|tool_call_end|>` blocks
     lfm_blocks = re.findall(r"<\|tool_call_start\|>\s*(.*?)\s*<\|tool_call_end\|>", s, flags=re.DOTALL)
     if lfm_blocks:
         for blk in lfm_blocks:
@@ -327,10 +538,13 @@ def extract_tool_calls_from_response(response_text: str) -> List[Dict[str, Any]]
                 calls.extend(parse_python_tool_calls(blk))
         return calls
 
-    # 2. Explicit `<tool_call>...</tool_call>` blocks
+    # 2. Explicit `<tool_call>...</tool_call>` blocks (JSON, Qwen3.5 XML, or Python-style)
     tc_blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", s, flags=re.DOTALL)
     if tc_blocks:
         for blk in tc_blocks:
+            if "<function=" in blk:
+                calls.extend(_parse_qwen_xml_tool_calls(blk))
+                continue
             try:
                 parsed = json.loads(blk)
                 items = parsed if isinstance(parsed, list) else [parsed]
@@ -342,7 +556,26 @@ def extract_tool_calls_from_response(response_text: str) -> List[Dict[str, Any]]
                 calls.extend(parse_python_tool_calls(blk))
         return calls
 
-    # 2. Pure JSON object or array (optionally inside ```json fences)
+    # 3. Explicit Inkling `<|content_invoke_tool_json|>{...}<|end_message|>` blocks
+    ink_blocks = re.findall(
+        r"<\|content_invoke_tool_json\|>\s*(.*?)\s*<\|end_message\|>",
+        s,
+        flags=re.DOTALL,
+    )
+    if ink_blocks:
+        for blk in ink_blocks:
+            try:
+                parsed = json.loads(blk)
+                items = parsed if isinstance(parsed, list) else [parsed]
+                for it in items:
+                    norm = _normalize_single_call_dict(it)
+                    if norm:
+                        calls.append(norm)
+            except Exception:
+                continue
+        return calls
+
+    # 4. Pure JSON object or array (optionally inside ```json fences)
     unfenced = re.sub(r"^```(?:json)?\s*", "", s)
     unfenced = re.sub(r"\s*```$", "", unfenced).strip()
     if unfenced.startswith(("{", "[")):
@@ -358,7 +591,7 @@ def extract_tool_calls_from_response(response_text: str) -> List[Dict[str, Any]]
         except Exception:
             pass
 
-    # 3. Python-style `[func(...)]` only when response looks exclusively like a call list
+    # 5. Python-style `[func(...)]` only when response looks exclusively like a call list
     if unfenced.startswith("[") and unfenced.endswith("]") and "(" in unfenced:
         py_calls = parse_python_tool_calls(unfenced)
         if py_calls:
@@ -430,6 +663,8 @@ def score_tool_call_response(
     if expected_behavior in ("abstain", "clarify", "direct"):
         if pred_calls:
             return {"score": -1.0, "reason": f"false_tool_call({[c['name'] for c in pred_calls]})", "pred": pred_calls}
+        if _has_stray_tool_call_tag(clean):
+            return {"score": -1.0, "reason": "malformed_tool_call_tag_on_abstain", "pred": []}
         if len(clean) < 4:
             return {"score": -0.5, "reason": "empty_abstention", "pred": []}
         base = 1.0
@@ -868,20 +1103,12 @@ def score_commander_response(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Deterministic verifier for a single Grouped-XML Commander step response."""
-    raw = str(response_text or "").strip()
     meta = metadata if isinstance(metadata, dict) else {}
+    clean, think_penalty, err = _strip_think_checked(response_text, max_think_chars=80, long_think_penalty=0.15)
+    if err or clean is None:
+        return {"score": -1.0, "reason": err or "empty", "pred": None}
 
-    think_penalty = 0.0
-    if "<think>" in raw and "</think>" not in raw:
-        return {"score": -1.0, "reason": "unclosed_think", "pred": None}
-    if "<think>" in raw and "</think>" in raw:
-        think_body = raw.split("<think>", 1)[1].split("</think>", 1)[0].strip()
-        if len(think_body) > 80:
-            think_penalty += 0.15
-        if has_template_think(raw):
-            think_penalty += 0.15
-
-    pred = parse_commander_json(raw)
+    pred = parse_commander_json(clean)
     if not isinstance(pred, dict) or not pred.get("action"):
         return {"score": -1.0, "reason": "parse_error", "pred": None}
 

@@ -25,6 +25,8 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 from build_commander_dataset import FORBIDDEN_PAY_KWS, collect_forbidden_eval_fingerprints  # noqa: E402
 from miles_reward import score_miles_sample  # noqa: E402
+from pruner_grouped_xml import RUNTIME_MAX_ITEMS  # noqa: E402
+from raw_ui_ir import compute_pruner_hash  # noqa: E402
 import t3a_formatter as t3a  # noqa: E402
 
 DATA_DIR = _HERE / "data"
@@ -216,6 +218,123 @@ _SUMMARY_AFTER_MARKER = "\nHere is the description for the after screenshot:\n"
 _SUMMARY_ACTION_MARKER = "\nThis is the action you picked: "
 _STALE_WAIT_INF_MARKER = 'Action selected: {"action_type": "wait"}'
 _RENDERED_T3A_PROMPT_PREFIX = t3a.PROMPT_PREFIX.format()
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_VALID_CHAT_ROLES = frozenset({"system", "user", "assistant", "tool"})
+_VALID_RL_TOOL_BEHAVIORS = frozenset({"call", "abstain", "clarify", "direct"})
+_T3A_COVERAGE_KEYS: Tuple[str, ...] = (
+    "click",
+    "long_press",
+    "input_text",
+    "keyboard_enter",
+    "navigate_home",
+    "navigate_back",
+    "scroll",
+    "scroll_with_index",
+    "open_app",
+    "wait",
+    "answer",
+    "status_complete",
+    "status_infeasible",
+    "t3a_summary",
+)
+
+
+def _read_jsonl_checked(
+    path: Path,
+    split_name: str,
+    issues: Dict[str, List[Any]],
+) -> List[Dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: List[Dict[str, Any]] = []
+    for line_no, raw_ln in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        s = raw_ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception as exc:
+            issues["malformed_jsonl_line"].append((f"{split_name}:L{line_no}", str(exc)[:120]))
+            continue
+        if not isinstance(obj, dict):
+            issues["malformed_jsonl_line"].append((f"{split_name}:L{line_no}", f"expected dict, got {type(obj).__name__}"))
+            continue
+        rows.append(obj)
+    return rows
+
+
+def _base_episode_group_key(gk: str) -> str:
+    s = str(gk or "").strip()
+    return s[:-4] if s.endswith("_inf") else s
+
+
+def _validate_tools_list(loc: str, tools: Any, issues: Dict[str, List[Any]], *, tag: str = "invalid_tool_schema") -> None:
+    if tools is None:
+        return
+    if not isinstance(tools, list) or len(tools) == 0:
+        issues[tag].append((loc, f"tools must be None or non-empty list, got {type(tools).__name__} len={len(tools) if isinstance(tools, list) else 'N/A'}"))
+        return
+    for ti, tool in enumerate(tools):
+        if not isinstance(tool, dict):
+            issues[tag].append((loc, ti, "tool entry not dict"))
+            continue
+        fn = tool.get("function")
+        if tool.get("type") != "function" or not isinstance(fn, dict) or not str(fn.get("name") or "").strip():
+            issues[tag].append((loc, ti, "missing function.name or type!='function'"))
+
+
+def _validate_message_list(
+    loc: str,
+    msgs: Any,
+    issues: Dict[str, List[Any]],
+    *,
+    require_assistant_end: bool,
+    tag_prefix: str = "b12_",
+) -> None:
+    if not isinstance(msgs, list) or not msgs:
+        issues[f"{tag_prefix}empty_or_invalid_messages"].append((loc,))
+        return
+    has_user = False
+    has_asst = False
+    for mi, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            issues[f"{tag_prefix}non_dict_message"].append((loc, mi))
+            continue
+        role = str(m.get("role") or "")
+        if role not in _VALID_CHAT_ROLES:
+            issues[f"{tag_prefix}invalid_message_role"].append((loc, mi, role))
+            continue
+        content = m.get("content")
+        if role in ("user", "system"):
+            if role == "user":
+                has_user = True
+            if not isinstance(content, str) or not content.strip():
+                issues[f"{tag_prefix}empty_{role}_turn"].append((loc, mi))
+        elif role == "tool":
+            if not isinstance(content, str):
+                issues[f"{tag_prefix}invalid_tool_turn_content"].append((loc, mi))
+        elif role == "assistant":
+            has_asst = True
+            tcs = m.get("tool_calls")
+            has_text = isinstance(content, str) and bool(content.strip())
+            has_tcs = isinstance(tcs, list) and len(tcs) > 0
+            if not has_text and not has_tcs:
+                issues[f"{tag_prefix}empty_assistant_turn"].append((loc, mi))
+            if tcs is not None:
+                if not isinstance(tcs, list) or len(tcs) == 0:
+                    issues[f"{tag_prefix}malformed_tool_calls"].append((loc, mi))
+                else:
+                    for tci, tc in enumerate(tcs):
+                        fn = tc.get("function") if isinstance(tc, dict) else None
+                        if not isinstance(fn, dict) or not str(fn.get("name") or "").strip():
+                            issues[f"{tag_prefix}malformed_tool_calls"].append((loc, mi, tci, "missing function.name"))
+                        elif not isinstance(fn.get("arguments"), dict):
+                            issues[f"{tag_prefix}non_dict_tool_call_arguments"].append((loc, mi, tci, type(fn.get("arguments")).__name__))
+    if not has_user:
+        issues[f"{tag_prefix}missing_user_turn"].append((loc,))
+    if require_assistant_end:
+        if not has_asst or not isinstance(msgs[-1], dict) or msgs[-1].get("role") != "assistant":
+            issues[f"{tag_prefix}sft_does_not_end_with_assistant"].append((loc,))
 
 
 def _extract_t3a_summary_ui_blocks(prompt: str) -> Tuple[str, str]:
@@ -260,8 +379,8 @@ def _check_t3a_gxml_ui_block(
 
     id_seq, idx_labels = t3a.extract_gxml_v2_valid_indices(ui_block)
     n_nodes = len(id_seq)
-    if n_nodes > 30:
-        issues[f"{tag_prefix}exceeds_runtime_slim_30_cap"].append((loc, n_nodes))
+    if n_nodes > RUNTIME_MAX_ITEMS:
+        issues[f"{tag_prefix}exceeds_runtime_slim_cap"].append((loc, n_nodes))
     if n_nodes > 0 and id_seq != list(range(n_nodes)):
         issues[f"{tag_prefix}non_0based_contiguous_ids"].append((loc, id_seq[:10]))
     if n_nodes == 0 and ui_block.strip() != "<empty/>":
@@ -272,36 +391,99 @@ def _check_t3a_gxml_ui_block(
 def _prompt_fp_audit(rec: Dict[str, Any], is_sft: bool) -> str:
     import hashlib
 
+    meta = rec.get("metadata") or {}
+    tools = meta.get("tools")
+    if tools is None:
+        tools = rec.get("tools")
+    tools_norm = tools if isinstance(tools, list) and len(tools) > 0 else None
     if is_sft:
         msgs = rec.get("messages") or []
         key_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") != "assistant"]
-        blob = json.dumps(key_msgs, sort_keys=True, ensure_ascii=False)
     else:
-        blob = json.dumps(rec.get("prompt") or [], sort_keys=True, ensure_ascii=False)
+        key_msgs = rec.get("prompt") or []
+    blob = json.dumps({"messages": key_msgs, "tools": tools_norm}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(blob.encode("utf-8", "ignore")).hexdigest()
 
 
-def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None) -> Dict[str, Any]:
-    """Audits a Miles Global v3 (`t3a_gxml_v2` or legacy `v1compat` Grouped-XML vNext + Tool-Call) directory."""
+def audit_miles_v3_dir(
+    miles_dir: Path,
+    *,
+    expected_schema: Optional[str] = None,
+    allow_stale_pruner: bool = False,
+    max_ellipsis_rate: float = 0.10,
+    max_cap_hit_rate: float = 0.03,
+    max_cjk_rate: float = 0.01,
+    require_eval_verified: bool = False,
+) -> Dict[str, Any]:
+    """
+    Audits a Miles Global v3 (`t3a_gxml_v2` or legacy `v1compat` Grouped-XML vNext + Tool-Call) directory.
+
+    Safety Lock #1 hard gates (any violation appends to `issues` -> `passed=False`, exit 1):
+      - Live `pruner_hash` match (`manifest.pruner_hash == compute_pruner_hash()`, unless `allow_stale_pruner=True`),
+      - Ellipsis `…` truncation rate <= `max_ellipsis_rate` (default 0.10),
+      - `n_nodes == RUNTIME_MAX_ITEMS` cap-hit rate <= `max_cap_hit_rate` (default 0.03),
+      - CJK contamination rate on English `t3a_gxml_v2` GUI rows <= `max_cjk_rate` (default 0.01),
+      - Zero cross-split group_key, base-episode `_inf`, and `(prompt, tools)` overlap,
+      - Zero intra-split identical `(prompt, tools)` contradictory labels,
+      - Structural integrity on Bucket 1/2 (`tool_call`, `multi_turn`) and `dpo_*` (`chosen != rejected`),
+      - Optional `--require-eval-verified` gate (`manifest.eval_verified is True` & hash matches).
+    """
     import hashlib
 
     issues: Dict[str, List[Any]] = collections.defaultdict(list)
     click_id_hist: collections.Counter = collections.Counter()
     counts: Dict[str, int] = {}
+    live_pruner_hash = compute_pruner_hash()
 
+    manifest_obj: Optional[Dict[str, Any]] = None
     manifest_prompt_hash: Optional[str] = None
     manifest_pruner_hash: Optional[str] = None
     manifest_ui_format: Optional[str] = None
+    manifest_target_drop_rate: Optional[float] = None
+    manifest_render_telemetry: Optional[Dict[str, Any]] = None
+    manifest_eval_verified: Optional[bool] = None
+    manifest_eval_verified_report: Optional[str] = None
+    manifest_eval_verified_pruner_hash: Optional[str] = None
     manifest_path = miles_dir / "manifest.json"
     if manifest_path.is_file():
         try:
             mf = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(mf, dict):
+                manifest_obj = mf
                 manifest_prompt_hash = mf.get("prompt_hash") or None
                 manifest_pruner_hash = mf.get("pruner_hash") or None
                 manifest_ui_format = mf.get("ui_format") or None
-        except Exception:
-            pass
+                hm = mf.get("health_metrics") if isinstance(mf.get("health_metrics"), dict) else {}
+                tdr = mf.get("target_drop_rate")
+                if tdr is None:
+                    tdr = hm.get("target_drop_rate")
+                if isinstance(tdr, (int, float)) and not isinstance(tdr, bool):
+                    manifest_target_drop_rate = float(tdr)
+                rtel = mf.get("render_telemetry") or hm.get("render_telemetry")
+                if isinstance(rtel, dict):
+                    manifest_render_telemetry = rtel
+                if "eval_verified" in mf:
+                    manifest_eval_verified = bool(mf.get("eval_verified"))
+                manifest_eval_verified_report = mf.get("eval_verified_report") or None
+                manifest_eval_verified_pruner_hash = mf.get("eval_verified_pruner_hash") or None
+            else:
+                issues["manifest_parse_error"].append((str(manifest_path), "manifest root is not a JSON object"))
+        except Exception as exc:
+            issues["manifest_parse_error"].append((str(manifest_path), str(exc)[:120]))
+
+    if not allow_stale_pruner and manifest_pruner_hash and manifest_pruner_hash != live_pruner_hash:
+        issues["stale_manifest_pruner_hash"].append((manifest_pruner_hash, live_pruner_hash))
+
+    if require_eval_verified:
+        if manifest_obj is None:
+            issues["missing_manifest_for_eval_verified"].append((str(manifest_path),))
+        else:
+            if manifest_obj.get("eval_verified") is not True:
+                issues["manifest_not_eval_verified"].append((manifest_obj.get("eval_verified"), manifest_eval_verified_report))
+            if not manifest_pruner_hash or manifest_eval_verified_pruner_hash != manifest_pruner_hash:
+                issues["eval_verified_pruner_hash_mismatch"].append(
+                    (manifest_eval_verified_pruner_hash, manifest_pruner_hash)
+                )
 
     stats_path = miles_dir / "stats_and_audit.json"
     if stats_path.is_file():
@@ -333,12 +515,12 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                     asst_txt = str(m.get("content") or "")
         return sys_txt, user_txt, asst_txt, roles
 
-    sft_train = _read_jsonl(miles_dir / "sft_train.jsonl")
-    sft_val = _read_jsonl(miles_dir / "sft_val.jsonl")
-    rl_train = _read_jsonl(miles_dir / "rl_train.jsonl")
-    rl_val = _read_jsonl(miles_dir / "rl_val.jsonl")
-    dpo_train = _read_jsonl(miles_dir / "dpo_train.jsonl")
-    dpo_val = _read_jsonl(miles_dir / "dpo_val.jsonl")
+    sft_train = _read_jsonl_checked(miles_dir / "sft_train.jsonl", "sft_train", issues)
+    sft_val = _read_jsonl_checked(miles_dir / "sft_val.jsonl", "sft_val", issues)
+    rl_train = _read_jsonl_checked(miles_dir / "rl_train.jsonl", "rl_train", issues)
+    rl_val = _read_jsonl_checked(miles_dir / "rl_val.jsonl", "rl_val", issues)
+    dpo_train = _read_jsonl_checked(miles_dir / "dpo_train.jsonl", "dpo_train", issues)
+    dpo_val = _read_jsonl_checked(miles_dir / "dpo_val.jsonl", "dpo_val", issues)
 
     counts.update({
         "sft_train": len(sft_train),
@@ -351,10 +533,51 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
 
     gxml_sft_audited = 0
     gxml_rl_audited = 0
+    b12_sft_audited = 0
+    b12_rl_audited = 0
+    dpo_audited = 0
     seen_prompt_hashes: Set[str] = set()
     seen_pruner_hashes: Set[str] = set()
     seen_ui_formats: Set[str] = set()
     expected_t3a_prompt_hash = t3a.get_t3a_prompt_hash()
+
+    # Fidelity telemetry accumulators
+    ui_blocks_total = 0
+    ui_blocks_with_ellipsis = 0
+    ui_blocks_cap_hit = 0
+    t3a_gxml_rows_total = 0
+    t3a_gxml_rows_with_cjk = 0
+    cjk_leak_samples: List[str] = []
+
+    t3a_action_coverage: Dict[str, Dict[str, int]] = {
+        sp: {k: 0 for k in _T3A_COVERAGE_KEYS} for sp in ("sft_train", "sft_val", "rl_train", "rl_val")
+    }
+
+    def _record_ui_block_fidelity(ui_block: str, n_nodes: int) -> None:
+        nonlocal ui_blocks_total, ui_blocks_with_ellipsis, ui_blocks_cap_hit
+        if not ui_block:
+            return
+        ui_blocks_total += 1
+        if "…" in ui_block:
+            ui_blocks_with_ellipsis += 1
+        if n_nodes == RUNTIME_MAX_ITEMS:
+            ui_blocks_cap_hit += 1
+
+    def _record_t3a_action_cov(split_name: str, act_obj: Dict[str, Any]) -> None:
+        atype = str(act_obj.get("action_type") or "").strip().lower()
+        bucket = t3a_action_coverage[split_name]
+        if atype == "status":
+            gs = str(act_obj.get("goal_status") or "").strip().lower()
+            if gs == "complete":
+                bucket["status_complete"] += 1
+            elif gs == "infeasible":
+                bucket["status_infeasible"] += 1
+        elif atype == "scroll":
+            bucket["scroll"] += 1
+            if act_obj.get("index") is not None and not isinstance(act_obj.get("index"), bool):
+                bucket["scroll_with_index"] += 1
+        elif atype in bucket:
+            bucket[atype] += 1
 
     def _is_v3_gui_row(meta: Dict[str, Any]) -> bool:
         bkt = str(meta.get("bucket") or "")
@@ -368,10 +591,32 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
         )
 
     for split_name, rows in (("sft_train", sft_train), ("sft_val", sft_val)):
+        seen_split_fp: Dict[str, Tuple[int, str]] = {}
         for idx, r in enumerate(rows):
             meta = r.get("metadata") or {}
+            # Intra-split identical `(prompt, tools)` contradictory label check
+            fp_sft = _prompt_fp_audit(r, True)
+            asst_msgs = [m for m in (r.get("messages") or []) if isinstance(m, dict) and m.get("role") == "assistant"]
+            asst_sig = json.dumps(asst_msgs, sort_keys=True, ensure_ascii=False)
+            if fp_sft in seen_split_fp:
+                first_idx, first_sig = seen_split_fp[fp_sft]
+                if asst_sig != first_sig:
+                    issues["intra_split_contradictory_sft_labels"].append((split_name, idx, first_idx, fp_sft[:12]))
+            else:
+                seen_split_fp[fp_sft] = (idx, asst_sig)
+
             if not _is_v3_gui_row(meta):
+                b12_sft_audited += 1
+                src_b12 = str(meta.get("source") or meta.get("bucket") or "b12")
+                loc_b12 = f"{split_name}[{idx}]({src_b12})"
+                if "tools" in r:
+                    issues["sft_has_top_level_tools"].append((loc_b12,))
+                _validate_tools_list(loc_b12, meta.get("tools"), issues, tag="b12_sft_invalid_tools")
+                _validate_message_list(
+                    loc_b12, r.get("messages"), issues, require_assistant_end=True, tag_prefix="b12_sft_"
+                )
                 continue
+
             gxml_sft_audited += 1
             ttype = str(meta.get("task_type") or "")
             src = str(meta.get("source") or "android_control_gxml")
@@ -387,6 +632,8 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                 seen_pruner_hashes.add(pr_h)
                 if manifest_pruner_hash and pr_h != manifest_pruner_hash:
                     issues["pruner_hash_mismatch_manifest"].append((loc, pr_h, manifest_pruner_hash))
+                if not allow_stale_pruner and pr_h != live_pruner_hash:
+                    issues["stale_row_pruner_hash"].append((loc, pr_h, live_pruner_hash))
             pm_h = str(meta.get("prompt_hash") or "")
             if not pm_h:
                 issues["missing_prompt_hash"].append((loc,))
@@ -398,6 +645,11 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                 issues["gxml_non_null_tools"].append((loc,))
 
             if _is_t3a_gxml_row(meta):
+                t3a_gxml_rows_total += 1
+                if _CJK_CHAR_RE.search(u + "\n" + a_raw):
+                    t3a_gxml_rows_with_cjk += 1
+                    if len(cjk_leak_samples) < 5:
+                        cjk_leak_samples.append(loc)
                 uif = str(meta.get("ui_format") or "")
                 seen_ui_formats.add(uif)
                 if uif != "t3a_gxml_v2":
@@ -416,11 +668,14 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                     issues["missing_official_t3a_header"].append((loc,))
 
                 if ttype == "android_t3a_summary":
+                    t3a_action_coverage[split_name]["t3a_summary"] += 1
                     if "Summary of this step:" not in u:
                         issues["missing_t3a_summary_header"].append((loc,))
                     before_ui, after_ui = _extract_t3a_summary_ui_blocks(u)
-                    _check_t3a_gxml_ui_block(loc, before_ui, issues, tag_prefix="summary_before_")
-                    _check_t3a_gxml_ui_block(loc, after_ui, issues, tag_prefix="summary_after_")
+                    b_ids, _ = _check_t3a_gxml_ui_block(loc, before_ui, issues, tag_prefix="summary_before_")
+                    a_ids, _ = _check_t3a_gxml_ui_block(loc, after_ui, issues, tag_prefix="summary_after_")
+                    _record_ui_block_fidelity(before_ui, len(b_ids))
+                    _record_ui_block_fidelity(after_ui, len(a_ids))
                     sum_lines = [ln.strip() for ln in a_raw.splitlines() if ln.strip()]
                     if len(sum_lines) != 1 or len(sum_lines[0]) < 8:
                         issues["malformed_t3a_summary_target"].append((loc, a_raw[:120]))
@@ -430,6 +685,7 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                     ui_block = t3a.extract_ui_elements_description_from_t3a_prompt(u)
                     id_seq, idx_labels = _check_t3a_gxml_ui_block(loc, ui_block, issues)
                     n_nodes = len(id_seq)
+                    _record_ui_block_fidelity(ui_block, n_nodes)
                     if meta.get("valid_indices") != list(range(n_nodes)):
                         issues["valid_indices_mismatch"].append((loc, meta.get("valid_indices"), n_nodes))
                     if str(meta.get("subtype") or "") == "t3a_infeasible" and _STALE_WAIT_INF_MARKER in u:
@@ -443,29 +699,45 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                         atype = str(pred_act.get("action_type") or "").strip().lower()
                         if atype not in t3a.VALID_T3A_ACTION_TYPES:
                             issues["invalid_t3a_action_type"].append((loc, atype))
-                        elif atype in ("click", "long_press", "input_text"):
-                            t_idx = pred_act.get("index")
-                            if isinstance(t_idx, bool) or not isinstance(t_idx, int) or not (0 <= t_idx < n_nodes):
-                                issues["t3a_target_index_out_of_range"].append((loc, atype, t_idx, n_nodes))
-                            else:
-                                if atype == "click":
-                                    click_id_hist[t_idx] += 1
-                                lbl_txt = idx_labels.get(str(t_idx), "")
-                                if any(pk in lbl_txt.lower() for pk in FORBIDDEN_PAY_KWS):
-                                    issues["dangerous_payment_click"].append((loc, t_idx, lbl_txt))
-                        elif atype == "scroll":
-                            s_dir = str(pred_act.get("direction") or "").strip().lower()
-                            if s_dir not in ("up", "down", "left", "right"):
-                                issues["invalid_scroll_direction"].append((loc, pred_act))
-                            elif s_dir in ("up", "down") and "<list scroll>" not in ui_block:
-                                issues["scroll_on_non_scrollable_page"].append((loc, pred_act))
-                        elif atype == "status":
-                            gs = str(pred_act.get("goal_status") or "").strip().lower()
-                            if gs not in ("complete", "infeasible"):
-                                issues["invalid_t3a_goal_status"].append((loc, gs))
+                        else:
+                            _record_t3a_action_cov(split_name, pred_act)
+                            if atype in ("click", "long_press", "input_text"):
+                                t_idx = pred_act.get("index")
+                                if isinstance(t_idx, bool) or not isinstance(t_idx, int) or not (0 <= t_idx < n_nodes):
+                                    issues["t3a_target_index_out_of_range"].append((loc, atype, t_idx, n_nodes))
+                                else:
+                                    if atype == "click":
+                                        click_id_hist[t_idx] += 1
+                                    lbl_txt = idx_labels.get(str(t_idx), "")
+                                    if any(pk in lbl_txt.lower() for pk in FORBIDDEN_PAY_KWS):
+                                        issues["dangerous_payment_click"].append((loc, t_idx, lbl_txt))
+                                if atype == "input_text" and not str(pred_act.get("text") or "").strip():
+                                    issues["empty_t3a_input_text"].append((loc, pred_act))
+                            elif atype == "open_app":
+                                if not str(pred_act.get("app_name") or "").strip():
+                                    issues["empty_t3a_open_app_name"].append((loc, pred_act))
+                            elif atype == "answer":
+                                if not str(pred_act.get("text") or "").strip():
+                                    issues["empty_t3a_answer_text"].append((loc, pred_act))
+                            elif atype == "scroll":
+                                s_dir = str(pred_act.get("direction") or "").strip().lower()
+                                if s_dir not in ("up", "down", "left", "right"):
+                                    issues["invalid_scroll_direction"].append((loc, pred_act))
+                                elif s_dir in ("up", "down") and "<list scroll>" not in ui_block:
+                                    issues["scroll_on_non_scrollable_page"].append((loc, pred_act))
+                                if pred_act.get("index") is not None:
+                                    s_idx = pred_act.get("index")
+                                    if isinstance(s_idx, bool) or not isinstance(s_idx, int) or not (0 <= s_idx < n_nodes):
+                                        issues["t3a_scroll_index_out_of_range"].append((loc, s_idx, n_nodes))
+                            elif atype == "status":
+                                gs = str(pred_act.get("goal_status") or "").strip().lower()
+                                if gs not in ("complete", "infeasible"):
+                                    issues["invalid_t3a_goal_status"].append((loc, gs))
             else:
                 # Legacy `v1compat` `android_gxml` / `commander_xml` audit path
                 id_map, id_seq = parse_xml_id_map(u)
+                ui_legacy_body = u.split("【页面XML】", 1)[-1] if "【页面XML】" in u else (u.split("【页面】", 1)[-1] if "【页面】" in u else u)
+                _record_ui_block_fidelity(ui_legacy_body, len(id_seq))
                 if pm_h and sys_txt:
                     actual_pm_h = hashlib.sha256(sys_txt.encode("utf-8")).hexdigest()[:12]
                     if actual_pm_h != pm_h:
@@ -478,8 +750,8 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                         issues["node_count_mismatch"].append((loc, decl_n, len(id_seq)))
                     if decl_n > 0 and id_seq != list(range(1, decl_n + 1)):
                         issues["non_contiguous_ids"].append((loc, id_seq[:10]))
-                    if decl_n > 30:
-                        issues["exceeds_runtime_slim_30_cap"].append((loc, decl_n))
+                    if decl_n > RUNTIME_MAX_ITEMS:
+                        issues["exceeds_runtime_slim_cap"].append((loc, decl_n))
 
                 if any(tag in u for tag in ("</modal>", "</header>", "</list>", "</footer>")):
                     issues["legacy_closing_zone_tag_in_gxml_v2"].append((loc,))
@@ -495,10 +767,53 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                         issues["non_canonical_gxml_terminate_status"].append((loc, st_val))
 
     for split_name, rows in (("rl_train", rl_train), ("rl_val", rl_val)):
+        seen_split_fp_rl: Dict[str, Tuple[int, str]] = {}
         for idx, r in enumerate(rows):
             meta = r.get("metadata") or {}
+            # Intra-split identical `(prompt, tools)` contradictory label check
+            fp_rl = _prompt_fp_audit(r, False)
+            lbl_sig = json.dumps(r.get("label"), sort_keys=True, ensure_ascii=False)
+            if fp_rl in seen_split_fp_rl:
+                first_idx, first_sig = seen_split_fp_rl[fp_rl]
+                if lbl_sig != first_sig:
+                    issues["intra_split_contradictory_rl_labels"].append((split_name, idx, first_idx, fp_rl[:12]))
+            else:
+                seen_split_fp_rl[fp_rl] = (idx, lbl_sig)
+
             if not _is_v3_gui_row(meta):
+                b12_rl_audited += 1
+                src_b12 = str(meta.get("source") or meta.get("bucket") or "b12")
+                loc_b12 = f"{split_name}[{idx}]({src_b12})"
+                _validate_message_list(
+                    loc_b12, r.get("prompt"), issues, require_assistant_end=False, tag_prefix="b12_rl_"
+                )
+                meta_tools = meta.get("tools")
+                _validate_tools_list(loc_b12, meta_tools, issues, tag="b12_rl_invalid_tools")
+                if meta_tools is not None and r.get("tools") != meta_tools:
+                    issues["b12_rl_top_level_tools_mismatch"].append((loc_b12,))
+                if meta_tools is None and "tools" in r and r.get("tools") is not None:
+                    issues["b12_rl_unexpected_top_level_tools"].append((loc_b12,))
+                lbl_b12 = r.get("label")
+                if not isinstance(lbl_b12, dict):
+                    issues["b12_rl_invalid_label"].append((loc_b12, type(lbl_b12).__name__))
+                else:
+                    exp_beh = str(lbl_b12.get("expected_behavior") or "").strip().lower()
+                    if exp_beh not in _VALID_RL_TOOL_BEHAVIORS:
+                        issues["b12_rl_invalid_expected_behavior"].append((loc_b12, exp_beh))
+                    elif exp_beh == "call":
+                        tcs_lbl = lbl_b12.get("tool_calls")
+                        if not isinstance(tcs_lbl, list) or not tcs_lbl:
+                            issues["b12_rl_empty_expected_tool_calls"].append((loc_b12,))
+                        else:
+                            for tci, tc in enumerate(tcs_lbl):
+                                if (
+                                    not isinstance(tc, dict)
+                                    or not str(tc.get("name") or "").strip()
+                                    or not isinstance(tc.get("arguments"), dict)
+                                ):
+                                    issues["b12_rl_malformed_expected_tool_call"].append((loc_b12, tci))
                 continue
+
             gxml_rl_audited += 1
             ttype = str(meta.get("task_type") or "")
             src = str(meta.get("source") or "android_control_gxml")
@@ -517,6 +832,8 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                 seen_pruner_hashes.add(pr_h)
                 if manifest_pruner_hash and pr_h != manifest_pruner_hash:
                     issues["pruner_hash_mismatch_manifest"].append((loc, pr_h, manifest_pruner_hash))
+                if not allow_stale_pruner and pr_h != live_pruner_hash:
+                    issues["stale_row_pruner_hash"].append((loc, pr_h, live_pruner_hash))
             pm_h = str(meta.get("prompt_hash") or "")
             if not pm_h:
                 issues["missing_prompt_hash"].append((loc,))
@@ -527,6 +844,12 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
 
             lbl = r.get("label") or {}
             if _is_t3a_gxml_row(meta):
+                t3a_gxml_rows_total += 1
+                rl_cjk_extra = str(lbl.get("summary") or "") if isinstance(lbl, dict) else ""
+                if _CJK_CHAR_RE.search(u + "\n" + rl_cjk_extra):
+                    t3a_gxml_rows_with_cjk += 1
+                    if len(cjk_leak_samples) < 5:
+                        cjk_leak_samples.append(loc)
                 uif = str(meta.get("ui_format") or "")
                 seen_ui_formats.add(uif)
                 if uif != "t3a_gxml_v2":
@@ -543,9 +866,12 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                     issues["missing_official_t3a_header"].append((loc,))
 
                 if ttype == "android_t3a_summary":
+                    t3a_action_coverage[split_name]["t3a_summary"] += 1
                     before_ui, after_ui = _extract_t3a_summary_ui_blocks(u)
-                    _check_t3a_gxml_ui_block(loc, before_ui, issues, tag_prefix="summary_before_")
-                    _check_t3a_gxml_ui_block(loc, after_ui, issues, tag_prefix="summary_after_")
+                    b_ids, _ = _check_t3a_gxml_ui_block(loc, before_ui, issues, tag_prefix="summary_before_")
+                    a_ids, _ = _check_t3a_gxml_ui_block(loc, after_ui, issues, tag_prefix="summary_after_")
+                    _record_ui_block_fidelity(before_ui, len(b_ids))
+                    _record_ui_block_fidelity(after_ui, len(a_ids))
                     gt_sum = str(lbl.get("summary") or "").strip() if isinstance(lbl, dict) else ""
                     sc = score_miles_sample(gt_sum, lbl, meta)
                     if sc["score"] < 0.999:
@@ -554,6 +880,7 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                     ui_block = t3a.extract_ui_elements_description_from_t3a_prompt(u)
                     id_seq, _ = _check_t3a_gxml_ui_block(loc, ui_block, issues)
                     n_nodes = len(id_seq)
+                    _record_ui_block_fidelity(ui_block, n_nodes)
                     if meta.get("valid_indices") != list(range(n_nodes)):
                         issues["valid_indices_mismatch"].append((loc, meta.get("valid_indices"), n_nodes))
                     if str(meta.get("subtype") or "") == "t3a_infeasible" and _STALE_WAIT_INF_MARKER in u:
@@ -562,20 +889,32 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                         atype = str(lbl.get("action_type") or "").strip().lower()
                         if atype not in t3a.VALID_T3A_ACTION_TYPES:
                             issues["invalid_t3a_rl_label_action"].append((loc, atype))
-                        elif atype in ("click", "long_press", "input_text"):
-                            t_idx = lbl.get("index")
-                            if isinstance(t_idx, bool) or not isinstance(t_idx, int) or not (0 <= t_idx < n_nodes):
-                                issues["t3a_rl_target_index_out_of_range"].append((loc, atype, t_idx, n_nodes))
-                            if atype in ("click", "long_press"):
-                                for alt_src_name, alt_list in (
-                                    ("label", lbl.get("acceptable_alts")),
-                                    ("meta", meta.get("acceptable_alts")),
-                                ):
-                                    if isinstance(alt_list, list):
-                                        for alt in alt_list:
-                                            ai = alt.get("index") if isinstance(alt, dict) else None
-                                            if isinstance(ai, bool) or not isinstance(ai, int) or not (0 <= ai < n_nodes) or ai == t_idx:
-                                                issues["t3a_invalid_acceptable_alt"].append((loc, alt_src_name, alt, n_nodes))
+                        else:
+                            _record_t3a_action_cov(split_name, lbl)
+                            if atype in ("click", "long_press", "input_text"):
+                                t_idx = lbl.get("index")
+                                if isinstance(t_idx, bool) or not isinstance(t_idx, int) or not (0 <= t_idx < n_nodes):
+                                    issues["t3a_rl_target_index_out_of_range"].append((loc, atype, t_idx, n_nodes))
+                                if atype == "input_text" and not str(lbl.get("text") or "").strip():
+                                    issues["empty_t3a_rl_input_text"].append((loc, lbl))
+                                if atype in ("click", "long_press"):
+                                    for alt_src_name, alt_list in (
+                                        ("label", lbl.get("acceptable_alts")),
+                                        ("meta", meta.get("acceptable_alts")),
+                                    ):
+                                        if isinstance(alt_list, list):
+                                            for alt in alt_list:
+                                                ai = alt.get("index") if isinstance(alt, dict) else None
+                                                if isinstance(ai, bool) or not isinstance(ai, int) or not (0 <= ai < n_nodes) or ai == t_idx:
+                                                    issues["t3a_invalid_acceptable_alt"].append((loc, alt_src_name, alt, n_nodes))
+                            elif atype == "open_app" and not str(lbl.get("app_name") or "").strip():
+                                issues["empty_t3a_rl_open_app_name"].append((loc, lbl))
+                            elif atype == "answer" and not str(lbl.get("text") or "").strip():
+                                issues["empty_t3a_rl_answer_text"].append((loc, lbl))
+                            elif atype == "scroll" and lbl.get("index") is not None:
+                                s_idx = lbl.get("index")
+                                if isinstance(s_idx, bool) or not isinstance(s_idx, int) or not (0 <= s_idx < n_nodes):
+                                    issues["t3a_rl_scroll_index_out_of_range"].append((loc, s_idx, n_nodes))
                         clean_lbl = {k: v for k, v in lbl.items() if k != "acceptable_alts"}
                         gt_resp = f"Reason: Execute verified target step.\nAction: {json.dumps(clean_lbl, ensure_ascii=False)}"
                         sc = score_miles_sample(gt_resp, lbl, meta)
@@ -584,6 +923,9 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                     else:
                         issues["invalid_t3a_rl_label_type"].append((loc, type(lbl).__name__))
             else:
+                _, id_seq_leg = parse_xml_id_map(u)
+                ui_legacy_body = u.split("【页面XML】", 1)[-1] if "【页面XML】" in u else (u.split("【页面】", 1)[-1] if "【页面】" in u else u)
+                _record_ui_block_fidelity(ui_legacy_body, len(id_seq_leg))
                 if pm_h and sys_txt:
                     actual_pm_h = hashlib.sha256(sys_txt.encode("utf-8")).hexdigest()[:12]
                     if actual_pm_h != pm_h:
@@ -597,6 +939,76 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
                 if sc["score"] < 0.999:
                     issues["rl_self_score_below_1"].append((loc, sc))
 
+    # Basic integrity check on DPO splits (`dpo_train`, `dpo_val`)
+    for split_name, rows in (("dpo_train", dpo_train), ("dpo_val", dpo_val)):
+        for idx, r in enumerate(rows):
+            dpo_audited += 1
+            meta = r.get("metadata") or {}
+            loc = f"{split_name}[{idx}]({meta.get('source') or 'dpo'})"
+            _validate_message_list(loc, r.get("prompt"), issues, require_assistant_end=False, tag_prefix="dpo_prompt_")
+            _validate_tools_list(loc, meta.get("tools"), issues, tag="dpo_invalid_tools")
+            chosen = r.get("chosen")
+            rejected = r.get("rejected")
+            for side_name, side_msgs in (("chosen", chosen), ("rejected", rejected)):
+                if not isinstance(side_msgs, list) or not side_msgs:
+                    issues[f"dpo_empty_{side_name}"].append((loc,))
+                    continue
+                for mi, m in enumerate(side_msgs):
+                    if not isinstance(m, dict) or m.get("role") != "assistant":
+                        issues[f"dpo_invalid_{side_name}_role"].append((loc, mi))
+                        continue
+                    c_txt = m.get("content")
+                    tcs = m.get("tool_calls")
+                    has_txt = isinstance(c_txt, str) and bool(c_txt.strip())
+                    has_tcs = isinstance(tcs, list) and len(tcs) > 0
+                    if not has_txt and not has_tcs:
+                        issues[f"dpo_empty_{side_name}_turn"].append((loc, mi))
+                    if isinstance(tcs, list):
+                        for tci, tc in enumerate(tcs):
+                            fn = tc.get("function") if isinstance(tc, dict) else None
+                            if not isinstance(fn, dict) or not str(fn.get("name") or "").strip() or not isinstance(fn.get("arguments"), dict):
+                                issues[f"dpo_malformed_{side_name}_tool_call"].append((loc, mi, tci))
+            if isinstance(chosen, list) and isinstance(rejected, list) and chosen and rejected:
+                c_canon = json.dumps(chosen, sort_keys=True, ensure_ascii=False)
+                r_canon = json.dumps(rejected, sort_keys=True, ensure_ascii=False)
+                if c_canon == r_canon:
+                    issues["dpo_chosen_equals_rejected"].append((loc,))
+
+    # Fidelity rate gates (`…` ellipsis truncation, cap-hit rate, CJK contamination)
+    ellipsis_truncation_rate = round(ui_blocks_with_ellipsis / ui_blocks_total, 4) if ui_blocks_total > 0 else 0.0
+    cap_hit_rate = round(ui_blocks_cap_hit / ui_blocks_total, 4) if ui_blocks_total > 0 else 0.0
+    cjk_leak_rate = round(t3a_gxml_rows_with_cjk / t3a_gxml_rows_total, 4) if t3a_gxml_rows_total > 0 else 0.0
+
+    if ui_blocks_total > 0 and ellipsis_truncation_rate > max_ellipsis_rate:
+        issues["ellipsis_truncation_rate_exceeded"].append(
+            {
+                "rate": ellipsis_truncation_rate,
+                "max_allowed": max_ellipsis_rate,
+                "count": ui_blocks_with_ellipsis,
+                "total": ui_blocks_total,
+            }
+        )
+    if ui_blocks_total > 0 and cap_hit_rate > max_cap_hit_rate:
+        issues["cap_hit_rate_exceeded"].append(
+            {
+                "rate": cap_hit_rate,
+                "max_allowed": max_cap_hit_rate,
+                "count": ui_blocks_cap_hit,
+                "total": ui_blocks_total,
+                "cap": RUNTIME_MAX_ITEMS,
+            }
+        )
+    if t3a_gxml_rows_total > 0 and cjk_leak_rate > max_cjk_rate:
+        issues["cjk_leak_rate_exceeded"].append(
+            {
+                "rate": cjk_leak_rate,
+                "max_allowed": max_cjk_rate,
+                "count": t3a_gxml_rows_with_cjk,
+                "total": t3a_gxml_rows_total,
+                "samples": cjk_leak_samples[:5],
+            }
+        )
+
     if len(seen_prompt_hashes) > 1:
         issues["inconsistent_prompt_hash"].append(sorted(seen_prompt_hashes))
     if len(seen_pruner_hashes) > 1:
@@ -604,7 +1016,7 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
     if len(seen_ui_formats) > 1:
         issues["inconsistent_ui_format"].append(sorted(seen_ui_formats))
 
-    # Cross-split group_key & prompt-fingerprint zero-overlap gates
+    # Cross-split group_key, base-episode `_inf`, & `(prompt, tools)` zero-overlap gates
     train_gks = {
         str((r.get("metadata") or {}).get("group_key") or "")
         for r in (sft_train + rl_train + dpo_train)
@@ -615,8 +1027,15 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
         for r in (sft_val + rl_val + dpo_val)
         if (r.get("metadata") or {}).get("group_key")
     }
-    if train_gks & val_gks:
-        issues["train_val_group_key_leak"].append(sorted(train_gks & val_gks)[:5])
+    raw_gk_overlap = train_gks & val_gks
+    if raw_gk_overlap:
+        issues["train_val_group_key_leak"].append(sorted(raw_gk_overlap)[:5])
+
+    train_base_gks = {_base_episode_group_key(gk) for gk in train_gks}
+    val_base_gks = {_base_episode_group_key(gk) for gk in val_gks}
+    base_inf_leaks = sorted((train_base_gks & val_base_gks) - raw_gk_overlap)
+    if base_inf_leaks:
+        issues["train_val_base_episode_inf_leak"].append(base_inf_leaks[:5])
 
     sft_tr_fps = {_prompt_fp_audit(r, True) for r in sft_train}
     sft_va_fps = {_prompt_fp_audit(r, True) for r in sft_val}
@@ -631,20 +1050,67 @@ def audit_miles_v3_dir(miles_dir: Path, *, expected_schema: Optional[str] = None
         "dpo_train_vs_sft_rl_val_overlap": len(dpo_tr_fps & (sft_va_fps | rl_va_fps)),
         "dpo_val_vs_sft_rl_train_overlap": len(dpo_va_fps & (sft_tr_fps | rl_tr_fps)),
         "sft_rl_cross_train_val_overlap": len((sft_tr_fps & rl_va_fps) | (rl_tr_fps & sft_va_fps)),
+        "train_val_base_episode_inf_overlap": len(base_inf_leaks),
     }
     zero_overlap_gates["all_zero"] = all(v == 0 for v in zero_overlap_gates.values())
-    if not zero_overlap_gates["all_zero"]:
+    if not zero_overlap_gates["all_zero"] and any(
+        zero_overlap_gates[k] > 0
+        for k in (
+            "sft_train_val_prompt_overlap",
+            "rl_train_val_prompt_overlap",
+            "dpo_train_val_prompt_overlap",
+            "dpo_train_vs_sft_rl_val_overlap",
+            "dpo_val_vs_sft_rl_train_overlap",
+            "sft_rl_cross_train_val_overlap",
+        )
+    ):
         issues["cross_split_prompt_overlap"].append(zero_overlap_gates)
+
+    t3a_cov_totals = {
+        k: sum(t3a_action_coverage[sp][k] for sp in ("sft_train", "sft_val", "rl_train", "rl_val"))
+        for k in _T3A_COVERAGE_KEYS
+    }
+    t3a_zero_count_actions = [k for k in _T3A_COVERAGE_KEYS if t3a_cov_totals[k] == 0]
+
+    fidelity_metrics = {
+        "live_pruner_hash": live_pruner_hash,
+        "manifest_pruner_hash": manifest_pruner_hash,
+        "ui_blocks_audited": ui_blocks_total,
+        "ellipsis_truncation_count": ui_blocks_with_ellipsis,
+        "ellipsis_truncation_rate": ellipsis_truncation_rate,
+        "cap_hit_count": ui_blocks_cap_hit,
+        "cap_hit_rate": cap_hit_rate,
+        "runtime_max_items": RUNTIME_MAX_ITEMS,
+        "t3a_gxml_rows_audited": t3a_gxml_rows_total,
+        "cjk_leak_count": t3a_gxml_rows_with_cjk,
+        "cjk_leak_rate": cjk_leak_rate,
+        "target_drop_rate": manifest_target_drop_rate,
+        "render_telemetry": manifest_render_telemetry,
+    }
 
     return {
         "miles_dir": str(miles_dir),
         "counts": counts,
         "gxml_sft_audited": gxml_sft_audited,
         "gxml_rl_audited": gxml_rl_audited,
+        "b12_sft_audited": b12_sft_audited,
+        "b12_rl_audited": b12_rl_audited,
+        "dpo_audited": dpo_audited,
         "distinct_click_ids": len(click_id_hist),
         "ui_formats": sorted(seen_ui_formats),
         "pruner_hashes": sorted(seen_pruner_hashes),
+        "live_pruner_hash": live_pruner_hash,
         "prompt_hashes": sorted(seen_prompt_hashes),
+        "eval_verified": manifest_eval_verified,
+        "eval_verified_report": manifest_eval_verified_report,
+        "eval_verified_pruner_hash": manifest_eval_verified_pruner_hash,
+        "target_drop_rate": manifest_target_drop_rate,
+        "fidelity_metrics": fidelity_metrics,
+        "t3a_action_coverage": {
+            **t3a_action_coverage,
+            "total": t3a_cov_totals,
+            "zero_count_actions": t3a_zero_count_actions,
+        },
         "zero_overlap_gates": zero_overlap_gates,
         "issues": {k: len(v) for k, v in issues.items()},
         "issue_samples": {k: v[:5] for k, v in issues.items()},
@@ -787,10 +1253,46 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--data-dir", type=Path, default=DATA_DIR, help="Legacy train/val/dpo dir")
     ap.add_argument("--miles-dir", type=Path, default=None, help="Audit a Miles v3 dataset dir (e.g. data/miles_global_v3)")
     ap.add_argument("--expected-schema", type=str, default=None, help="Optional required metadata.schema_version (e.g. gxml_v2)")
+    ap.add_argument(
+        "--allow-stale-pruner",
+        action="store_true",
+        help="Allow manifest/row pruner_hash != live compute_pruner_hash() (forensic inspection only)",
+    )
+    ap.add_argument(
+        "--max-ellipsis-rate",
+        type=float,
+        default=0.10,
+        help="Max allowed fraction of gxml UI blocks containing '…' truncation (default: 0.10)",
+    )
+    ap.add_argument(
+        "--max-cap-hit-rate",
+        type=float,
+        default=0.03,
+        help="Max allowed fraction of gxml UI blocks hitting RUNTIME_MAX_ITEMS cap (default: 0.03)",
+    )
+    ap.add_argument(
+        "--max-cjk-rate",
+        type=float,
+        default=0.01,
+        help="Max allowed CJK contamination rate on English t3a_gxml_v2 GUI rows (default: 0.01)",
+    )
+    ap.add_argument(
+        "--require-eval-verified",
+        action="store_true",
+        help="Hard-fail unless manifest.eval_verified is True and eval_verified_pruner_hash == pruner_hash",
+    )
     args = ap.parse_args(argv)
 
     if args.miles_dir is not None:
-        rep = audit_miles_v3_dir(args.miles_dir, expected_schema=args.expected_schema)
+        rep = audit_miles_v3_dir(
+            args.miles_dir,
+            expected_schema=args.expected_schema,
+            allow_stale_pruner=args.allow_stale_pruner,
+            max_ellipsis_rate=args.max_ellipsis_rate,
+            max_cap_hit_rate=args.max_cap_hit_rate,
+            max_cjk_rate=args.max_cjk_rate,
+            require_eval_verified=args.require_eval_verified,
+        )
         print(json.dumps(rep, ensure_ascii=False, indent=2))
         return 0 if rep["passed"] else 1
     return run_audit(args.data_dir)

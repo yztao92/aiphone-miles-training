@@ -3,23 +3,28 @@
 Unified Colab Full-Pipeline Trainer for `miles_global_v3`:
   Stage 1: Multi-Turn Assistant-Only BF16 LoRA SFT  (`sft_train.jsonl` / `sft_val.jsonl`)
   Stage 2: Precomputed-Ref Small-Beta DPO           (`dpo_train.jsonl` / `dpo_val.jsonl`)
-  Stage 3: Online Rule-Reward GRPO                  (`rl_train.jsonl` / `rl_smoke_128.jsonl`)
-           -> 100% parity with `model_training/miles_reward.py` (`score_miles_sample`)
+  (Default `--stage all` / `--stage sft_dpo` runs SFT -> DPO [-> `--merge-export`];
+   run full-dataset GRPO via `train_colab_iterative_rl.py` using SGLang + Strict TITO + R3 + TIS.
+   Optional inline `--stage grpo` remains available with `lora_dropout=0.0` parity + best-weight reload.)
 
 Designed for single-GPU Google Colab runtimes with ZERO extra pip dependencies beyond
 pre-installed `torch`, `transformers`, and `peft`:
   - `--preset h100_24b` : Colab H100 (80GB) + `LiquidAI/LFM2-24B-A2B` (BF16 LoRA)
   - `--preset a100_8b`  : Colab A100 (40GB) + `LiquidAI/LFM2-8B-A1B`  (BF16 LoRA)
 
-Key Miles/LFM2 parity guarantees:
+Key Miles / Multi-Model (LFM2, Qwen3.5, LFM2.5, Inkling) parity guarantees:
   1. Prefix-diff multi-turn Assistant-only LossMask (exact match to Miles `MultiTurnLossMaskGenerator`,
      works identically whether the model's Jinja template has `{% generation %}` or not).
-  2. Top-level `tools` passed ONLY when non-empty (`android_gxml` rows omit tools cleanly).
-  3. LFM2 special tool tags (`<|tool_call_start|>`, `<|tool_call_end|>`) preserved during GRPO decoding
-     (`skip_special_tokens=False`, stripping only end-of-turn / pad tokens).
-  4. Dynamic `nn.Linear` discovery for LFM2 MoE (`q_proj`, `k_proj`, `v_proj`, `out_proj`, `in_proj`,
-     `w1`, `w2`, `w3`), never touching `lm_head`, 1D Conv, Norm, or router gate weights.
+  2. Top-level `tools` passed ONLY when non-empty (`android_gxml` rows omit tools cleanly), and
+     `enable_thinking=False` passed safely whenever supported by the tokenizer template (e.g. Qwen3.5).
+  3. Native tool tags (`<|tool_call_start|>`, `<|tool_call_end|>`, `<tool_call>`, `</tool_call>`)
+     preserved during decoding (`skip_special_tokens=False`, stripping only end-of-turn / pad markers).
+  4. Dynamic `nn.Linear` discovery (`q_proj`, `k_proj`, `v_proj`, `out_proj`, `in_proj`, `w1`, `w2`, `w3`,
+     `o_proj`, `gate_proj`, `up_proj`, `down_proj`; on HF `Lfm2MoeForCausalLM`, fused 3D MoE expert params
+     stay frozen while attention + dense FFN projections adapt cleanly), never touching `lm_head`, 1D Conv,
+     Norm, or router gate weights.
   5. Tail-only `lm_head` logits computation for DPO & GRPO to keep peak VRAM low on 8K-10K sequences.
+  6. Dataset Safety Lock #2: verifies `manifest.json`, `pruner_hash`, and `eval_verified` before GPU training.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import argparse
 import collections
 import gc
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -98,8 +104,8 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "dpo_sft_anchor": 0.05,
         "dpo_grad_accum": 16,
         "dpo_save_every": 200,
-        "grpo_max_prompt_len": 6144,
-        "grpo_max_new_tokens": 384,
+        "grpo_max_prompt_len": 7680,
+        "grpo_max_new_tokens": 512,
         "grpo_max_samples": 3200,
         "grpo_group_size": 4,
         "grpo_prompts_per_step": 4,
@@ -116,7 +122,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "lora_r": 32,
         "lora_alpha": 64,
         "lora_dropout": 0.05,
-        "sft_max_seq_len": 8192,
+        "sft_max_seq_len": 10240,
         "sft_epochs": 1.0,
         "sft_lr": 1.5e-4,
         "sft_grad_accum": 32,
@@ -129,8 +135,8 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "dpo_sft_anchor": 0.05,
         "dpo_grad_accum": 16,
         "dpo_save_every": 150,
-        "grpo_max_prompt_len": 4096,
-        "grpo_max_new_tokens": 384,
+        "grpo_max_prompt_len": 7680,
+        "grpo_max_new_tokens": 512,
         "grpo_max_samples": 3200,
         "grpo_group_size": 4,
         "grpo_prompts_per_step": 4,
@@ -182,11 +188,36 @@ def _unwrap_token_ids(out: Any) -> List[int]:
     return [int(x) for x in ids]
 
 
+def _tokenizer_supports_enable_thinking(tokenizer: Any) -> bool:
+    """
+    Returns True iff `tokenizer` explicitly declares `enable_thinking` support in its
+    `chat_template` (e.g. Qwen3.5 / LFM2.5 thinking templates) or `apply_chat_template`
+    method signature. Keeps non-thinking tokenizers (e.g. LFM2) 100% untouched.
+    """
+    tmpl = getattr(tokenizer, "chat_template", None)
+    if isinstance(tmpl, str) and "enable_thinking" in tmpl:
+        return True
+    if isinstance(tmpl, Mapping) and any(
+        isinstance(v, str) and "enable_thinking" in v for v in tmpl.values()
+    ):
+        return True
+    fn = getattr(tokenizer, "apply_chat_template", None)
+    if callable(fn):
+        try:
+            sig = inspect.signature(fn)
+            if "enable_thinking" in sig.parameters:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
 def apply_chat_ids(
     tokenizer: Any,
     messages: List[Dict[str, Any]],
     tools: Optional[List[Dict[str, Any]]] = None,
     add_generation_prompt: bool = False,
+    enable_thinking: Optional[bool] = False,
 ) -> List[int]:
     kwargs: Dict[str, Any] = {
         "tokenize": True,
@@ -194,7 +225,16 @@ def apply_chat_ids(
     }
     if tools:
         kwargs["tools"] = tools
-    out = tokenizer.apply_chat_template(messages, **kwargs)
+    if enable_thinking is not None and _tokenizer_supports_enable_thinking(tokenizer):
+        kwargs["enable_thinking"] = enable_thinking
+    try:
+        out = tokenizer.apply_chat_template(messages, **kwargs)
+    except TypeError as exc:
+        if "enable_thinking" in kwargs and "enable_thinking" in str(exc):
+            kwargs.pop("enable_thinking", None)
+            out = tokenizer.apply_chat_template(messages, **kwargs)
+        else:
+            raise
     return _unwrap_token_ids(out)
 
 
@@ -325,10 +365,16 @@ def extract_last_user_text(prompt_msgs: Sequence[Dict[str, Any]]) -> str:
 
 def clean_generated_completion(raw_text: str, tokenizer: Any = None) -> str:
     """
-    Cleans end-of-turn / pad markers while PRESERVING `<|tool_call_start|>` and `<|tool_call_end|>`.
+    Cleans end-of-turn / pad markers while PRESERVING native tool tags
+    (`<|tool_call_start|>`, `<|tool_call_end|>`, `<tool_call>`, `</tool_call>`).
     """
     text = raw_text
-    stop_tokens = ["<|im_end|>", "<|endoftext|>", "<|end_of_text|>"]
+    stop_tokens = [
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|end_of_text|>",
+        "<|content_model_end_sampling|>",
+    ]
     if tokenizer is not None:
         for attr in ("eos_token", "pad_token"):
             tok_str = getattr(tokenizer, attr, None)
@@ -465,18 +511,164 @@ def discover_lora_target_modules(
 
 
 # ---------------------------------------------------------------------------
-# Dataset Auto-Download Helper (Public GitHub Release `miles-global-v3-data`)
+# Dataset Safety Lock #2 & Auto-Download Helper (`miles-global-v3-data`)
 # ---------------------------------------------------------------------------
 
+V3_REQUIRED_FILES: Tuple[str, ...] = (
+    "sft_train.jsonl",
+    "sft_val.jsonl",
+    "dpo_train.jsonl",
+    "dpo_val.jsonl",
+    "rl_train.jsonl",
+    "rl_smoke_128.jsonl",
+    "manifest.json",
+)
 
-def ensure_v3_dataset(data_dir: Path, auto_download: bool) -> Path:
-    required = ("sft_train.jsonl", "sft_val.jsonl", "dpo_train.jsonl", "dpo_val.jsonl", "rl_train.jsonl", "rl_smoke_128.jsonl")
-    if all((data_dir / f).exists() for f in required):
-        LOG.info("[data] Using existing V3 dataset at %s", data_dir)
-        return data_dir
-    if not auto_download:
-        missing = [f for f in required if not (data_dir / f).exists()]
-        raise FileNotFoundError(f"Missing V3 dataset files in {data_dir}: {missing} (pass --auto-download-v3)")
+
+def resolve_expected_pruner_hash(expected_pruner_hash: Optional[str] = None) -> Optional[str]:
+    """
+    Returns the expected 12-char `pruner_hash`: explicit CLI override takes precedence,
+    otherwise queries local `pruner_grouped_xml.get_pruner_hash()` if importable.
+    """
+    if expected_pruner_hash is not None and str(expected_pruner_hash).strip():
+        return str(expected_pruner_hash).strip()
+    try:
+        from model_training.pruner_grouped_xml import get_pruner_hash
+        return str(get_pruner_hash()).strip()
+    except Exception:
+        try:
+            from pruner_grouped_xml import get_pruner_hash  # type: ignore[import-not-found]
+            return str(get_pruner_hash()).strip()
+        except Exception:
+            return None
+
+
+def validate_v3_manifest(
+    data_dir: Path,
+    *,
+    expected_pruner_hash: Optional[str] = None,
+    require_eval_verified: bool = True,
+) -> Dict[str, Any]:
+    """
+    Safety Lock #2: Verifies `data_dir/manifest.json` exists, matches the active
+    `pruner_hash` (when `pruner_grouped_xml` is importable or `--expected-pruner-hash`
+    is given), and — for non-smoke GPU runs — carries a valid `eval_verified=True`
+    stamp whose `eval_verified_pruner_hash == pruner_hash`.
+    """
+    manifest_path = data_dir / "manifest.json"
+    if not manifest_path.exists():
+        raise FileNotFoundError(
+            f"[SAFETY LOCK #2] Missing manifest.json in {data_dir}. "
+            f"Refusing to train on unversioned dataset (rebuild or re-download miles_global_v3)."
+        )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"[SAFETY LOCK #2] Corrupted manifest.json at {manifest_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"[SAFETY LOCK #2] manifest.json at {manifest_path} must be a JSON object.")
+
+    actual_hash = manifest.get("pruner_hash")
+    exp_hash = resolve_expected_pruner_hash(expected_pruner_hash)
+    if exp_hash:
+        if not isinstance(actual_hash, str) or actual_hash.strip() != exp_hash:
+            raise RuntimeError(
+                f"[SAFETY LOCK #2] Stale/mismatched dataset pruner_hash in {manifest_path}: "
+                f"manifest.pruner_hash={actual_hash!r} != expected={exp_hash!r}. "
+                f"Wipe cached dataset and re-download/rebuild miles_global_v3, or pass "
+                f"--expected-pruner-hash to override intentionally."
+            )
+
+    if require_eval_verified:
+        ev_flag = manifest.get("eval_verified")
+        ev_hash = manifest.get("eval_verified_pruner_hash")
+        valid_hash_str = isinstance(actual_hash, str) and bool(actual_hash.strip())
+        if ev_flag is not True or not valid_hash_str or ev_hash != actual_hash:
+            raise RuntimeError(
+                f"[SAFETY LOCK #2] Refusing to launch full GPU training on unverified dataset "
+                f"({manifest_path}): eval_verified={ev_flag!r}, "
+                f"eval_verified_pruner_hash={ev_hash!r}, pruner_hash={actual_hash!r}. "
+                f"Verify the pruner on AndroidWorld eval and stamp manifest.json via "
+                f"`build_miles_global_dataset.py --eval-verified-report <report>`, "
+                f"or pass --allow-unverified (or --dry-run-smoke) to bypass intentionally."
+            )
+    return manifest
+
+
+def _wipe_directory_contents(directory: Path) -> None:
+    if not directory.exists():
+        return
+    for child in directory.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+
+
+def ensure_v3_dataset(
+    data_dir: Path,
+    auto_download: bool,
+    *,
+    expected_pruner_hash: Optional[str] = None,
+    allow_unverified: bool = False,
+    dry_run_smoke: bool = False,
+) -> Path:
+    require_eval_verified = (not dry_run_smoke) and (not allow_unverified)
+    exp_hash = resolve_expected_pruner_hash(expected_pruner_hash)
+
+    has_all_files = all((data_dir / f).exists() for f in V3_REQUIRED_FILES)
+    if has_all_files:
+        stale_reason: Optional[str] = None
+        if exp_hash:
+            try:
+                cur_manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+                cur_hash = cur_manifest.get("pruner_hash") if isinstance(cur_manifest, dict) else None
+            except Exception as exc:
+                cur_hash = None
+                stale_reason = f"unreadable manifest.json ({exc})"
+            if stale_reason is None and (not isinstance(cur_hash, str) or cur_hash.strip() != exp_hash):
+                stale_reason = f"manifest.pruner_hash={cur_hash!r} != expected={exp_hash!r}"
+
+        if stale_reason is None:
+            manifest = validate_v3_manifest(
+                data_dir,
+                expected_pruner_hash=expected_pruner_hash,
+                require_eval_verified=require_eval_verified,
+            )
+            LOG.info(
+                "[data] Using verified V3 dataset at %s (pruner_hash=%s, eval_verified=%s)",
+                data_dir,
+                manifest.get("pruner_hash"),
+                manifest.get("eval_verified"),
+            )
+            return data_dir
+
+        if not auto_download:
+            # Delegate to validate_v3_manifest so the exact Safety Lock error is raised
+            validate_v3_manifest(
+                data_dir,
+                expected_pruner_hash=expected_pruner_hash,
+                require_eval_verified=require_eval_verified,
+            )
+
+        LOG.warning(
+            "[data] Stale cached V3 dataset at %s (%s). Wiping cache and re-downloading release...",
+            data_dir,
+            stale_reason,
+        )
+        _wipe_directory_contents(data_dir)
+    else:
+        if not auto_download:
+            missing = [f for f in V3_REQUIRED_FILES if not (data_dir / f).exists()]
+            raise FileNotFoundError(
+                f"Missing V3 dataset files in {data_dir}: {missing} (pass --auto-download-v3)"
+            )
+        if data_dir.exists():
+            LOG.warning(
+                "[data] Incomplete V3 dataset cache at %s; wiping before clean download...",
+                data_dir,
+            )
+            _wipe_directory_contents(data_dir)
 
     data_dir.mkdir(parents=True, exist_ok=True)
     tar_path = data_dir / V3_TARBALL_NAME
@@ -497,10 +689,24 @@ def ensure_v3_dataset(data_dir: Path, auto_download: bool) -> Path:
     LOG.info("[data] SHA256 verified (%s). Extracting...", actual_sha[:16])
 
     with tarfile.open(tar_path, "r:gz") as tf:
-        tf.extractall(path=data_dir)
+        if sys.version_info >= (3, 12):
+            tf.extractall(path=data_dir, filter="data")
+        else:
+            tf.extractall(path=data_dir)
     tar_path.unlink(missing_ok=True)
     sha_path.unlink(missing_ok=True)
-    LOG.info("[data] V3 dataset ready at %s", data_dir)
+
+    manifest = validate_v3_manifest(
+        data_dir,
+        expected_pruner_hash=expected_pruner_hash,
+        require_eval_verified=require_eval_verified,
+    )
+    LOG.info(
+        "[data] V3 dataset ready & verified at %s (pruner_hash=%s, eval_verified=%s)",
+        data_dir,
+        manifest.get("pruner_hash"),
+        manifest.get("eval_verified"),
+    )
     return data_dir
 
 
@@ -595,6 +801,67 @@ def sft_sequence_loss(model: Any, input_ids: Any, labels: Any) -> Tuple[Any, int
         reduction="mean",
     )
     return loss, num_tokens
+
+
+def set_lora_dropout(model: Any, p: float = 0.0) -> Dict[Any, float]:
+    """
+    Sets dropout probability `p` on every PEFT LoRA dropout module in `model` and
+    returns `{module: old_p}` so callers can restore previous values. Prevents the
+    eval()-vs-train() logprob mismatch that corrupts on-policy GRPO KL/PG losses.
+    """
+    import torch.nn as nn
+
+    prev: Dict[Any, float] = {}
+    for name, mod in model.named_modules():
+        if isinstance(mod, nn.Dropout) and "lora_dropout" in name:
+            if mod not in prev:
+                prev[mod] = float(mod.p)
+            mod.p = float(p)
+        elif hasattr(mod, "lora_dropout") and isinstance(getattr(mod, "lora_dropout"), nn.ModuleDict):
+            for sub in mod.lora_dropout.values():
+                if isinstance(sub, nn.Dropout):
+                    if sub not in prev:
+                        prev[sub] = float(sub.p)
+                    sub.p = float(p)
+    return prev
+
+
+def restore_lora_dropout(prev: Dict[Any, float]) -> None:
+    for mod, old_p in prev.items():
+        mod.p = float(old_p)
+
+
+def reload_lora_adapter_weights(model: Any, adapter_dir: Optional[Path]) -> bool:
+    """Reloads `adapter_dir/adapter_model.safetensors` into the live PEFT model in-place."""
+    if adapter_dir is None:
+        return False
+    best_sf = adapter_dir / "adapter_model.safetensors"
+    if not best_sf.exists():
+        return False
+    from safetensors.torch import load_file
+
+    sd = load_file(str(best_sf))
+    live_sd = model.state_dict()
+    reloaded = 0
+    for k in live_sd:
+        if "lora_" in k:
+            kc = k.replace(".default.", ".")
+            if kc in sd:
+                live_sd[k].copy_(sd[kc].to(device=live_sd[k].device, dtype=live_sd[k].dtype))
+                reloaded += 1
+    return reloaded > 0
+
+
+def resolve_pipeline_stages(stage: str) -> List[str]:
+    """
+    Maps CLI `--stage` to ordered stage list.
+    Both `--stage all` and `--stage sft_dpo` run SFT -> DPO (skipping inline HF GRPO;
+    use `train_colab_iterative_rl.py` for full SGLang+TITO+R3+TIS GRPO, or pass
+    `--stage grpo` explicitly).
+    """
+    if stage in ("all", "sft_dpo"):
+        return ["sft", "dpo"]
+    return [stage]
 
 
 def save_lora_checkpoint(model: Any, tokenizer: Any, save_dir: Path, meta: Optional[Dict[str, Any]] = None) -> None:
@@ -1052,6 +1319,29 @@ def run_stage_grpo(
     import torch
 
     LOG.info("================ [Stage 3] Online GRPO (miles_reward.py) ================")
+    prev_dropouts = set_lora_dropout(model, 0.0)
+    if prev_dropouts:
+        LOG.info(
+            "[GRPO] Enforced lora_dropout=0.0 across %d LoRA dropout modules (eval/train logprob parity).",
+            len(prev_dropouts),
+        )
+    try:
+        return _run_stage_grpo_impl(model, tokenizer, data_dir, out_dir, backup_dir, args, device)
+    finally:
+        restore_lora_dropout(prev_dropouts)
+
+
+def _run_stage_grpo_impl(
+    model: Any,
+    tokenizer: Any,
+    data_dir: Path,
+    out_dir: Path,
+    backup_dir: Optional[Path],
+    args: argparse.Namespace,
+    device: Any,
+) -> Path:
+    import torch
+
     raw_rl = load_jsonl(data_dir / ("rl_smoke_128.jsonl" if args.dry_run_smoke else "rl_train.jsonl"))
     raw_eval = load_jsonl(data_dir / "rl_smoke_128.jsonl", limit=12 if args.dry_run_smoke else args.grpo_eval_samples)
 
@@ -1300,15 +1590,30 @@ def merge_and_export_bf16(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Colab V3 Unified SFT -> DPO -> GRPO BF16 LoRA Trainer")
+    ap = argparse.ArgumentParser(description="Colab V3 Unified SFT -> DPO [-> Merge] BF16 LoRA Trainer")
     ap.add_argument("--preset", choices=sorted(PRESETS.keys()), default="h100_24b")
-    ap.add_argument("--stage", choices=["sft", "dpo", "grpo", "all"], default="all")
+    ap.add_argument(
+        "--stage",
+        choices=["sft", "dpo", "sft_dpo", "grpo", "all"],
+        default="all",
+        help="Pipeline stage(s). Both `all` and `sft_dpo` run SFT -> DPO (skip inline GRPO; use train_colab_iterative_rl.py).",
+    )
     ap.add_argument("--model-id", default=None, help="Override preset HF model ID or local path")
     ap.add_argument("--data-dir", type=Path, default=Path("/content/miles_global_v3"))
     ap.add_argument("--out-dir", type=Path, default=Path("/content/lfm_v3_out"))
     ap.add_argument("--backup-dir", type=Path, default=None, help="Optional Google Drive backup dir for LoRA checkpoints")
     ap.add_argument("--init-adapter", type=Path, default=None, help="Optional existing LoRA adapter dir to resume from")
     ap.add_argument("--auto-download-v3", action="store_true", help="Auto-download public miles-global-v3-data Release")
+    ap.add_argument(
+        "--expected-pruner-hash",
+        default=None,
+        help="Safety Lock #2: expected 12-char pruner_hash (defaults to local pruner_grouped_xml.get_pruner_hash() when importable)",
+    )
+    ap.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="Safety Lock #2 bypass: allow non-smoke GPU training even when manifest.json lacks eval_verified=True",
+    )
     ap.add_argument("--dry-run-smoke", action="store_true", help="2-minute sanity run across requested stages")
     ap.add_argument("--merge-export", action="store_true", help="Merge final LoRA into full BF16 HF weights on CPU")
     ap.add_argument("--seed", type=int, default=42)
@@ -1317,6 +1622,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Optional overrides (None = use preset default)
     ap.add_argument("--lora-r", type=int, default=None)
     ap.add_argument("--lora-alpha", type=int, default=None)
+    ap.add_argument("--lora-dropout", type=float, default=None)
     ap.add_argument("--sft-max-seq-len", type=int, default=None)
     ap.add_argument("--sft-epochs", type=float, default=None)
     ap.add_argument("--sft-max-samples", type=int, default=None)
@@ -1355,6 +1661,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def resolve_args_with_preset(args: argparse.Namespace) -> argparse.Namespace:
     cfg = PRESETS[args.preset]
+    if getattr(args, "stage", None) == "grpo" and getattr(args, "lora_dropout", None) is None:
+        args.lora_dropout = 0.0
     for k, v in cfg.items():
         if getattr(args, k, None) is None:
             setattr(args, k, v)
@@ -1388,7 +1696,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.preset, args.stage, args.model_id, args.dry_run_smoke, device,
     )
 
-    ensure_v3_dataset(args.data_dir, auto_download=args.auto_download_v3)
+    ensure_v3_dataset(
+        args.data_dir,
+        auto_download=args.auto_download_v3,
+        expected_pruner_hash=args.expected_pruner_hash,
+        allow_unverified=args.allow_unverified,
+        dry_run_smoke=args.dry_run_smoke,
+    )
 
     LOG.info("[model] Loading tokenizer & BF16 base model: %s", args.model_id)
     tokenizer = AutoTokenizer.from_pretrained(args.model_id)
@@ -1427,7 +1741,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     final_adapter: Optional[Path] = args.init_adapter
-    stages = ["sft", "dpo", "grpo"] if args.stage == "all" else [args.stage]
+    stages = resolve_pipeline_stages(args.stage)
+    if args.stage == "all":
+        LOG.info(
+            "[pipeline] --stage all runs SFT -> DPO (skipping inline HF Stage-3 GRPO). "
+            "Pass --merge-export and run `model_training/train_colab_iterative_rl.py` for full GRPO "
+            "(SGLang + Strict TITO + R3 + TIS), or invoke `--stage grpo` explicitly."
+        )
 
     # Pre-encode a shared stratified greedy eval set so we track true Base -> SFT -> DPO -> GRPO reward lift
     raw_smoke_eval = load_jsonl(
@@ -1448,17 +1768,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for st in stages:
         if st == "sft":
             final_adapter = run_stage_sft(model, tokenizer, args.data_dir, args.out_dir, args.backup_dir, args, device)
-            # Reload best SFT weights before Stage 2
-            best_sf = final_adapter / "adapter_model.safetensors"
-            if best_sf.exists():
-                from safetensors.torch import load_file
-                sd = load_file(str(best_sf))
-                live_sd = model.state_dict()
-                for k in live_sd:
-                    if "lora_" in k:
-                        kc = k.replace(".default.", ".")
-                        if kc in sd:
-                            live_sd[k].copy_(sd[kc].to(device=live_sd[k].device, dtype=live_sd[k].dtype))
+            # Reload best SFT weights before eval & Stage 2
+            reload_lora_adapter_weights(model, final_adapter)
             if shared_eval_items and not args.dry_run_smoke:
                 ev_sft = evaluate_grpo_smoke(model, tokenizer, shared_eval_items, args.grpo_max_new_tokens, device)
                 stage_evals["after_sft"] = ev_sft
@@ -1466,16 +1777,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 append_jsonl(args.out_dir / "metrics.jsonl", {"stage": "eval_after_sft", **ev_sft})
         elif st == "dpo":
             final_adapter = run_stage_dpo(model, tokenizer, args.data_dir, args.out_dir, args.backup_dir, args, device)
-            best_sf = final_adapter / "adapter_model.safetensors"
-            if best_sf.exists():
-                from safetensors.torch import load_file
-                sd = load_file(str(best_sf))
-                live_sd = model.state_dict()
-                for k in live_sd:
-                    if "lora_" in k:
-                        kc = k.replace(".default.", ".")
-                        if kc in sd:
-                            live_sd[k].copy_(sd[kc].to(device=live_sd[k].device, dtype=live_sd[k].dtype))
+            reload_lora_adapter_weights(model, final_adapter)
             if shared_eval_items and not args.dry_run_smoke:
                 ev_dpo = evaluate_grpo_smoke(model, tokenizer, shared_eval_items, args.grpo_max_new_tokens, device)
                 stage_evals["after_dpo"] = ev_dpo
@@ -1483,6 +1785,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 append_jsonl(args.out_dir / "metrics.jsonl", {"stage": "eval_after_dpo", **ev_dpo})
         elif st == "grpo":
             final_adapter = run_stage_grpo(model, tokenizer, args.data_dir, args.out_dir, args.backup_dir, args, device)
+            # Reload best GRPO weights before after_grpo eval so summary matches merged_bf16
+            reload_lora_adapter_weights(model, final_adapter)
             if shared_eval_items and not args.dry_run_smoke:
                 ev_grpo = evaluate_grpo_smoke(model, tokenizer, shared_eval_items, args.grpo_max_new_tokens, device)
                 stage_evals["after_grpo"] = ev_grpo

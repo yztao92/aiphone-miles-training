@@ -395,21 +395,41 @@ def _to_signed32(v: int) -> int:
 
 
 def ac_forest_to_raw_tree(forest_bytes: bytes) -> Tuple[Optional[RawXmlNode], int, int, str]:
-    """Decodes an AndroidControl `AndroidAccessibilityForest` proto blob into `(RawXmlNode, w, h, fg_pkg)`."""
+    """Decodes an AndroidControl/AndroidWorld `AndroidAccessibilityForest` proto blob into `(RawXmlNode, w, h, fg_pkg)`.
+
+    Sorts windows ascending by `window.layer` (proto field 4) so later sibling = higher Z-order,
+    respects proto3 `false` defaults for `is_visible_to_user` (23) and `is_enabled` (16), and
+    preserves each window's real package name (never overwriting systemui windows with `fg_pkg`).
+    """
     forest = _parse_proto(forest_bytes)
     win_roots: List[RawXmlNode] = []
     max_w, max_h = 1080, 2400
     fg_pkg = ""
 
-    for w_idx, w_bytes in enumerate(forest.get(1, [])):
+    # Pre-parse windows so we can compute screen dimensions and sort bottom-to-top by window.layer.
+    parsed_windows: List[Tuple[int, int, Dict[int, List[Any]], Optional[Tuple[int, int, int, int]], bool]] = []
+    for orig_idx, w_bytes in enumerate(forest.get(1, [])):
         w = _parse_proto(w_bytes)
+        w_bounds: Optional[Tuple[int, int, int, int]] = None
         if 1 in w:
             wb = _parse_proto(w[1][0])
+            wl = _to_signed32(wb.get(1, [0])[0])
+            wt = _to_signed32(wb.get(2, [0])[0])
             wr = _to_signed32(wb.get(3, [0])[0])
             wbot = _to_signed32(wb.get(4, [0])[0])
+            if wr > wl and wbot > wt:
+                w_bounds = (wl, wt, wr, wbot)
             if 320 <= wr <= 3000 and 480 <= wbot <= 4000:
                 max_w = max(max_w, wr)
                 max_h = max(max_h, wbot)
+        w_layer = _to_signed32(w.get(4, [0])[0])
+        is_active = bool(w.get(8, [0])[0])
+        parsed_windows.append((w_layer, orig_idx, w, w_bounds, is_active))
+
+    # Ascending by window.layer (later sibling = higher Z-order); stable tie-break by orig_idx.
+    parsed_windows.sort(key=lambda item: (item[0], item[1]))
+
+    for w_layer, _orig_idx, w, w_bounds, is_active in parsed_windows:
         if 11 not in w:
             continue
         tree = _parse_proto(w[11][0])
@@ -419,11 +439,12 @@ def ac_forest_to_raw_tree(forest_bytes: bytes) -> Tuple[Optional[RawXmlNode], in
 
         parsed_nodes: List[Optional[RawXmlNode]] = [None] * len(node_blobs)
         child_id_lists: List[List[int]] = [[] for _ in range(len(node_blobs))]
-        visible_flags: List[bool] = [True] * len(node_blobs)
+        visible_flags: List[bool] = [False] * len(node_blobs)
+        win_pkg = ""
 
         for idx, nb in enumerate(node_blobs):
             nd = _parse_proto(nb)
-            is_vis = bool(nd.get(23, [1])[0])
+            is_vis = bool(nd.get(23, [0])[0])
             visible_flags[idx] = is_vis
             b_tuple: Optional[Tuple[int, int, int, int]] = None
             if 2 in nd:
@@ -440,8 +461,8 @@ def ac_forest_to_raw_tree(forest_bytes: bytes) -> Tuple[Optional[RawXmlNode], in
             pkg = nd[6][0].decode("utf-8", "ignore") if 6 in nd else ""
             txt = nd[7][0].decode("utf-8", "ignore") if 7 in nd else ""
             rid = nd[10][0].decode("utf-8", "ignore") if 10 in nd else ""
-            if pkg and "systemui" not in pkg.lower() and "inputmethod" not in pkg.lower() and not fg_pkg:
-                fg_pkg = pkg
+            if pkg and not win_pkg:
+                win_pkg = pkg
             is_hint = (not txt and bool(hint)) or (bool(txt) and txt == hint)
             if not txt and hint:
                 txt = hint
@@ -470,9 +491,19 @@ def ac_forest_to_raw_tree(forest_bytes: bytes) -> Tuple[Optional[RawXmlNode], in
                 selected=bool(nd.get(22, [0])[0]),
                 scrollable=bool(nd.get(21, [0])[0]),
                 is_hint=is_hint,
-                enabled=bool(nd.get(16, [1])[0]),
-                window_layer=w_idx,
+                enabled=bool(nd.get(16, [0])[0]),
+                window_layer=w_layer,
             )
+
+        if win_pkg:
+            low_wp = win_pkg.lower()
+            if "systemui" not in low_wp and "inputmethod" not in low_wp and ".ime" not in low_wp:
+                w_is_large = (
+                    w_bounds is not None
+                    and (w_bounds[2] - w_bounds[0]) * (w_bounds[3] - w_bounds[1]) * 2 >= max_w * max_h
+                )
+                if not fg_pkg or is_active or w_is_large:
+                    fg_pkg = win_pkg
 
         # Identify candidate roots (nodes never referenced as a visible child) and wire a strictly
         # cycle-free, depth-bounded tree via iterative BFS/DFS so malformed cyclic or ultra-deep
@@ -532,14 +563,17 @@ def ac_forest_to_raw_tree(forest_bytes: bytes) -> Tuple[Optional[RawXmlNode], in
                     stack.append(item)
 
         if len(built_roots) == 1:
+            if not built_roots[0].pkg and win_pkg:
+                built_roots[0].pkg = win_pkg
             win_roots.append(built_roots[0])
         elif len(built_roots) > 1:
+            root_pkg = next((r.pkg for r in built_roots if r.pkg), "") or win_pkg
             win_roots.append(
                 RawXmlNode(
-                    pkg=fg_pkg,
+                    pkg=root_pkg,
                     cls="android.widget.FrameLayout",
-                    bounds=(0, 0, max_w, max_h),
-                    window_layer=w_idx,
+                    bounds=w_bounds or (0, 0, max_w, max_h),
+                    window_layer=w_layer,
                     children=built_roots,
                 )
             )
@@ -1217,6 +1251,27 @@ def _clean_t3a_step_instruction(raw_instr: str) -> str:
     return s[0].upper() + s[1:]
 
 
+def _trim_reason_snippet(raw: str, max_len: int) -> str:
+    """Word-boundary trim and quote sanitization for synthetic T3A Reason/Summary snippets."""
+    s = re.sub(r"\s+", " ", (raw or "").strip())
+    if not s:
+        return ""
+    s = s.replace('"', "'")
+    if len(s) > max_len:
+        cut = s[:max_len].rstrip()
+        sp = cut.rfind(" ")
+        if sp >= int(max_len * 0.6):
+            cut = cut[:sp].rstrip(" ,;:-")
+        else:
+            cut = cut.rstrip(" ,;:-")
+        s = cut
+    standalone_q = [m.start() for m in re.finditer(r"(?<!\w)'|'(?!\w)", s)]
+    if len(standalone_q) % 2 == 1:
+        idx = standalone_q[-1]
+        s = (s[:idx] + s[idx + 1 :]).strip()
+    return s
+
+
 def build_t3a_reason_and_summary(
     action_dict: Dict[str, Any],
     goal: str,
@@ -1226,12 +1281,14 @@ def build_t3a_reason_and_summary(
     """Produces concise, grounded English `(reason, one_line_summary)` matching official T3A style."""
     atype = str(action_dict.get("action_type") or "").strip().lower()
     instr = _clean_t3a_step_instruction(step_instr)
+    goal_snip = _trim_reason_snippet(goal, 180)
+    lbl_snip = _trim_reason_snippet(target_label, 120)
 
     if atype == "click":
         idx = action_dict["index"]
-        lbl = target_label or f"UI element {idx}"
+        lbl = lbl_snip or f"UI element {idx}"
         reason = (
-            f'To make progress toward "{goal[:90]}", I should tap "{lbl}" (UI element {idx}).'
+            f'To make progress toward "{goal_snip}", I should tap "{lbl}" (UI element {idx}).'
             if not instr
             else f'{instr.rstrip(".")}, so I will tap "{lbl}" (UI element {idx}).'
         )
@@ -1240,7 +1297,7 @@ def build_t3a_reason_and_summary(
 
     if atype == "long_press":
         idx = action_dict["index"]
-        lbl = target_label or f"UI element {idx}"
+        lbl = lbl_snip or f"UI element {idx}"
         reason = (
             f'Long-pressing "{lbl}" (UI element {idx}) opens the required context options.'
             if not instr
@@ -1251,14 +1308,16 @@ def build_t3a_reason_and_summary(
 
     if atype == "input_text":
         idx = action_dict["index"]
-        txt = str(action_dict.get("text") or "")
-        lbl = target_label or f"input field {idx}"
+        txt_raw = str(action_dict.get("text") or "")
+        txt_snip = _trim_reason_snippet(txt_raw, 120)
+        txt_sum = _trim_reason_snippet(txt_raw, 80)
+        lbl = lbl_snip or f"input field {idx}"
         reason = (
-            f'I need to enter "{txt[:60]}" into "{lbl}" (UI element {idx}) to continue the task.'
+            f'I need to enter "{txt_snip}" into "{lbl}" (UI element {idx}) to continue the task.'
             if not instr
-            else f'{instr.rstrip(".")}, so I will type "{txt[:60]}" into element {idx}.'
+            else f'{instr.rstrip(".")}, so I will type "{txt_snip}" into element {idx}.'
         )
-        summary = f'Typed "{txt[:48]}" into "{lbl}" (element {idx}).'
+        summary = f'Typed "{txt_sum}" into "{lbl}" (element {idx}).'
         return reason, summary
 
     if atype == "scroll":
@@ -1272,7 +1331,7 @@ def build_t3a_reason_and_summary(
         return reason, summary
 
     if atype == "open_app":
-        app = str(action_dict.get("app_name") or "")
+        app = _trim_reason_snippet(str(action_dict.get("app_name") or ""), 80)
         reason = f'The goal requires using "{app}", so I should open "{app}" directly with open_app.'
         summary = f'Opened the "{app}" app.'
         return reason, summary
@@ -1302,15 +1361,17 @@ def build_t3a_reason_and_summary(
         return reason, summary
 
     if atype == "answer":
-        ans = str(action_dict.get("text") or "")
-        reason = f'I have the information requested by the user, so I will answer "{ans[:80]}".'
-        summary = f'Answered the user: "{ans[:60]}".'
+        ans_raw = str(action_dict.get("text") or "")
+        ans_snip = _trim_reason_snippet(ans_raw, 120)
+        ans_sum = _trim_reason_snippet(ans_raw, 80)
+        reason = f'I have the information requested by the user, so I will answer "{ans_snip}".'
+        summary = f'Answered the user: "{ans_sum}".'
         return reason, summary
 
     if atype == "status":
         st = str(action_dict.get("goal_status") or "complete").strip().lower()
         if st == "complete":
-            reason = f'All required steps for "{goal[:90]}" have been carried out and the current screen reflects the desired result.'
+            reason = f'All required steps for "{goal_snip}" have been carried out and the current screen reflects the desired result.'
             summary = "Confirmed the goal is complete."
         else:
             reason = "The requested goal cannot be completed given the current device state and available information."

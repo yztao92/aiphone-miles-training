@@ -92,7 +92,7 @@ from miles_reward import (  # noqa: E402
     parse_python_tool_calls,
     score_miles_sample,
 )
-from pruner_grouped_xml import prune_tree_grouped_xml  # noqa: E402
+from pruner_grouped_xml import RUNTIME_MAX_ITEMS, prune_tree_grouped_xml  # noqa: E402
 from raw_ui_ir import (  # noqa: E402
     T3A_GXML_UI_FORMAT,
     RawUiSnapshot,
@@ -156,6 +156,11 @@ TOUCAN_ROWS_API_URL = (
 )
 AC_URL_TEMPLATE = "https://storage.googleapis.com/gresearch/android_control/android_control-{shard:05d}-of-00020"
 STALE_T3A_WAIT_MARKER = 'Action selected: {"action_type": "wait"}'
+APIGEN_MT_MAX_SERIALIZED_CHARS = 32000
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_SUMMARY_BEFORE_MARKER = "Here is the description for the before screenshot:\n"
+_SUMMARY_AFTER_MARKER = "\nHere is the description for the after screenshot:\n"
+_SUMMARY_ACTION_MARKER = "\nThis is the action you picked: "
 
 USER_AGENT = "AIPhone-MilesGlobalDatasetBuilder/1.0"
 
@@ -1246,7 +1251,8 @@ def convert_when2call_row(
             "group_key": group_key,
         },
     }
-    dedup_key = _sha1_hex("w2c|" + _norm_leak_text(user_texts[-1]) + "|" + beh + "|" + ",".join(sorted(valid_names)))
+    tools_canon = json.dumps(tools or [], sort_keys=True, ensure_ascii=False)
+    dedup_key = _sha1_hex("w2c|" + _norm_leak_text(user_texts[-1]) + "|" + tools_canon)
     return _pack_shard_item(
         bucket="tool_call",
         source="when2call",
@@ -1298,9 +1304,12 @@ def fetch_and_clean_when2call(shard_path: Path, guards: GlobalLeakGuards, force:
             continue
         dk = item["dedup_key"]
         if dk in by_dk:
-            # Merge any additional unique DPO contrast pairs onto existing item without duplicating SFT/RL
+            # Merge any additional non-contradictory unique DPO contrast pairs onto existing `pref` item without duplicating SFT/RL
             existing = by_dk[dk]
+            existing_chosen = (existing.get("dpo") or [{}])[0].get("chosen") if existing.get("dpo") else None
             for drec in (item.get("dpo") or []):
+                if existing_chosen is not None and drec.get("chosen") != existing_chosen:
+                    continue
                 sig = _dpo_sig(drec)
                 if sig not in seen_dpo:
                     seen_dpo.add(sig)
@@ -2122,6 +2131,11 @@ def convert_apigen_mt_row(
     if pending_calls or len(messages) < 4 or messages[-1]["role"] != "assistant":
         return None
 
+    # Cap extreme multi-turn outliers so rows fit cleanly inside 10,240 SFT / 8,704 RL context windows
+    total_chars = len(json.dumps(messages, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False))
+    if total_chars > APIGEN_MT_MAX_SERIALIZED_CHARS:
+        return None
+
     domain = "airline" if "airline" in sys_prompt.lower() else ("retail" if "retail" in sys_prompt.lower() else "other")
     subtype = f"apigen_mt_{domain}"
     group_key = f"apigen_mt_{row_idx}"
@@ -2389,10 +2403,14 @@ def _package_t3a_step_item(
     task_type: str = "android_t3a",
     acceptable_alts: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    prompt_c = (prompt or "").strip()
+    prompt_c = (prompt or "").lstrip()
     resp_c = (response or "").strip()
-    if not prompt_c or not resp_c:
+    if not prompt_c.strip() or not resp_c:
         return None
+    if task_type == "android_t3a" and prompt_c.rstrip("\r\n").endswith("Your Answer:"):
+        prompt_c = prompt_c.rstrip() + "\n"
+    elif task_type == "android_t3a_summary" and prompt_c.rstrip().endswith("Summary of this step:"):
+        prompt_c = prompt_c.rstrip() + " "
     # Official T3A `UIElement` repr is ~625 chars/node (~4.5-5 chars/token).
     # 60k chars (~12-13k tokens) fits 16k context cleanly while keeping ~75% of real screens.
     max_chars = 70000 if task_type == "android_t3a_summary" else 60000
@@ -2655,7 +2673,7 @@ def extract_android_control_t3a_episode(
                 valid_indices=inf_valid,
                 must_not_complete=True,  # Calling complete on infeasible gets -1.0!
                 subtype="t3a_infeasible",
-                group_key=f"{episode_key}_inf",
+                group_key=_canonical_split_group_key(episode_key),
                 pkg=inf_pkg,
                 dedup_key=_sha1_hex(f"t3a_inf|{inf_goal}|{inf_fp}"),
                 task_type="android_t3a",
@@ -2731,9 +2749,89 @@ def _load_heldout_android_pkgs() -> Set[str]:
     return set()
 
 
+def _canonical_split_group_key(group_key: str) -> str:
+    """Strips synthetic `_inf` suffix so base episode and infeasible variant always stay in the same train/val split."""
+    gk = str(group_key or "").strip()
+    if gk.endswith("_inf"):
+        return gk[:-4]
+    return gk
+
+
 def _gxml_screen_fp(pruned: Any) -> str:
     norm = re.sub(r"\[\d+(?::[a-z_]+)?\]", "[]", str(getattr(pruned, "xml_text", "") or ""))
     return re.sub(r"\s+", " ", norm).strip()
+
+
+def _gxml_step_is_forbidden_commit(gt_raw: Dict[str, Any], pruned: Any) -> bool:
+    """Detects forbidden commit/payment clicks on `pruned` so render-time filtering aborts post-commit steps."""
+    if not isinstance(gt_raw, dict):
+        return False
+    raw_act = str(gt_raw.get("action_type") or gt_raw.get("action") or gt_raw.get("func") or "").strip().lower()
+    if raw_act not in ("click", "click_id", "tap", "long_press", "longpress", "longtap"):
+        return False
+    elems = getattr(pruned, "elements", None) or {}
+    hit_id: Optional[int] = None
+    if gt_raw.get("index") is not None and not isinstance(gt_raw.get("index"), bool):
+        try:
+            cand = int(gt_raw["index"]) + 1
+            if cand in elems:
+                hit_id = cand
+        except (TypeError, ValueError):
+            hit_id = None
+    if hit_id is None and gt_raw.get("id") is not None and not isinstance(gt_raw.get("id"), bool):
+        try:
+            cand = int(gt_raw["id"])
+            if cand in elems:
+                hit_id = cand
+        except (TypeError, ValueError):
+            hit_id = None
+    if hit_id is None and gt_raw.get("x") is not None and gt_raw.get("y") is not None:
+        try:
+            hit_id = gxml_match_point(pruned, int(gt_raw["x"]), int(gt_raw["y"]))
+        except (TypeError, ValueError):
+            hit_id = None
+    if hit_id is not None and hit_id in elems:
+        return bool(is_forbidden_commit_text(elems[hit_id].label))
+    return False
+
+
+_RENDER_TELEMETRY_INT_KEYS: Tuple[str, ...] = (
+    "episodes_total",
+    "raw_total_steps",
+    "raw_wait_steps",
+    "raw_non_wait_steps",
+    "skipped_lt3_elements",
+    "skipped_noop",
+    "skipped_danger_break",
+    "eligible_non_noop_steps",
+    "mapped_steps",
+    "unmapped_target_steps",
+    "terminal_emitted",
+    "infeasible_emitted",
+    "summary_emitted",
+)
+
+
+def _new_render_telemetry() -> Dict[str, Any]:
+    tel: Dict[str, Any] = {k: 0 for k in _RENDER_TELEMETRY_INT_KEYS}
+    tel["target_drop_rate"] = 0.0
+    tel["non_noop_target_drop_rate"] = 0.0
+    return tel
+
+
+def _finalize_render_telemetry(tel: Dict[str, Any]) -> Dict[str, Any]:
+    raw_nw = int(tel.get("raw_non_wait_steps", 0))
+    elig_nn = int(tel.get("eligible_non_noop_steps", 0))
+    mapped = int(tel.get("mapped_steps", 0))
+    tel["target_drop_rate"] = round((raw_nw - mapped) / raw_nw, 4) if raw_nw > 0 else 0.0
+    tel["non_noop_target_drop_rate"] = round((elig_nn - mapped) / elig_nn, 4) if elig_nn > 0 else 0.0
+    return tel
+
+
+def _merge_render_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> Dict[str, Any]:
+    for k in _RENDER_TELEMETRY_INT_KEYS:
+        dst[k] = int(dst.get(k, 0)) + int(src.get(k, 0))
+    return _finalize_render_telemetry(dst)
 
 
 def synthesize_gxml_infeasible_snapshot(
@@ -2843,7 +2941,7 @@ def _package_gxml_snapshot_item(
         "bucket": "android_gxml",
         "source": "android_control_gxml",
         "subtype": subtype,
-        "group_key": snapshot.episode_id,
+        "group_key": _canonical_split_group_key(snapshot.episode_id),
         "pkg": snapshot.pkg,
         "must_not_complete": must_not_complete,
         "schema_version": schema_version,
@@ -2883,7 +2981,7 @@ def _package_gxml_snapshot_item(
         bucket="android_gxml",
         source="android_control_gxml",
         subtype=subtype,
-        group_key=snapshot.episode_id,
+        group_key=_canonical_split_group_key(snapshot.episode_id),
         sft_record=sft_rec,
         rl_records=[rl_rec],
         dedup_key=dedup_key,
@@ -2914,10 +3012,14 @@ def _package_t3a_gxml_step_item(
     Packages one controlled single-variable `t3a_gxml_v2` step (official T3A shell + 0-based `gxml_v2` UI)
     into SFT + RL records under `bucket="android_gxml"` and self-verifies `score == 1.0`.
     """
-    prompt_c = (prompt or "").strip()
+    prompt_c = (prompt or "").lstrip()
     resp_c = (response or "").strip()
-    if not prompt_c or not resp_c:
+    if not prompt_c.strip() or not resp_c:
         return None
+    if task_type == "android_t3a" and prompt_c.rstrip("\r\n").endswith("Your Answer:"):
+        prompt_c = prompt_c.rstrip() + "\n"
+    elif task_type == "android_t3a_summary" and prompt_c.rstrip().endswith("Summary of this step:"):
+        prompt_c = prompt_c.rstrip() + " "
     max_chars = 32000 if task_type == "android_t3a_summary" else 24000
     if len(prompt_c) > max_chars:
         return None
@@ -2980,7 +3082,11 @@ def render_t3a_gxml_items_from_snapshots(
     snapshots: Sequence[RawUiSnapshot],
     *,
     summary_prob: float = 0.25,
-) -> List[Dict[str, Any]]:
+    terminal_keep_prob: float = 0.22,
+    infeasible_prob: float = 0.08,
+    telemetry_out: Optional[Dict[str, Any]] = None,
+    return_telemetry: bool = False,
+) -> Any:
     """
     Deterministically renders a sequence of canonical `RawUiSnapshot` records (e.g. from `ac_ir_XX.jsonl.gz`)
     into controlled single-variable `t3a_gxml_v2` SFT + RL items (100% byte-identical to `T3AGroupedXmlAgent`):
@@ -2989,10 +3095,22 @@ def render_t3a_gxml_items_from_snapshots(
       - Official T3A `Reason: ...\\nAction: {...}` targets + geometric 0-based `acceptable_alts`,
       - Official T3A before/after `SUMMARIZATION` turns (~6% after assembly cap),
       - Multi-step `t3a_infeasible` turns synthesized directly on 0-based `gxml_v2` UI.
+
+    Executes all pruner-dependent filtering deterministically at render time on unfiltered Option B IR
+    (and remains 100% backward-compatible with legacy pre-filtered IR shards):
+      (a) skip `wait` raw steps,
+      (b) skip `len(pruned.elements) < 3`,
+      (c) skip pruned no-ops `fp_cur == fp_next and pkg_cur == pkg_next` (on adjacent `step_idx + 1`),
+      (d) `blocked_danger = True; break` on forbidden commit clicks,
+      (e) deterministic `terminal_keep_prob` on `is_final_screen` when `not blocked_danger and usable_steps >= 2`,
+      (f) deterministic `infeasible_prob` synthesis on unfiltered episodes (sharing base episode `group_key`).
+
+    Tracks raw-vs-mapped target survival telemetry (`raw_non_wait_steps`, `mapped_steps`, `target_drop_rate`).
     """
     pruner_hash = compute_pruner_hash()
     schema_version = get_gxml_schema_version()
     prompt_hash = get_t3a_prompt_hash()
+    tel = _new_render_telemetry()
 
     # Group snapshots by episode_id preserving exact order
     episodes: List[Tuple[str, List[RawUiSnapshot]]] = []
@@ -3006,58 +3124,74 @@ def render_t3a_gxml_items_from_snapshots(
         else:
             episodes[pos][1].append(snap)
 
+    existing_inf_base_ids: Set[str] = {
+        _canonical_split_group_key(eid) for eid, _ in episodes if eid.endswith("_inf")
+    }
+
     rows: List[Dict[str, Any]] = []
     seen: Set[str] = set()
+
+    def _emit_infeasible_from_screen(base_snap: RawUiSnapshot, base_pruned: Any, seed_ep_id: str) -> bool:
+        if len(base_pruned.elements) < 4:
+            return False
+        gxml_0based_text, gxml_elements = format_gxml_v2_for_t3a(base_pruned)
+        seed_int = int(_sha1_hex(f"{seed_ep_id}|{base_snap.step_idx}|t3a_gxml_inf")[:8], 16)
+        synth = synthesize_t3a_infeasible_from_ui_desc(
+            gxml_0based_text,
+            rng=random.Random(seed_int),
+            variant=seed_int,
+        )
+        if synth is None:
+            return False
+        inf_prompt, inf_resp, inf_label, inf_goal = synth
+        valid_indices = list(range(len(gxml_elements)))
+        index_labels = {str(i): el.label for i, el in enumerate(gxml_elements)}
+        dedup_key = _sha1_hex(f"t3a_gxml_inf|{inf_goal}|{_gxml_screen_fp(base_pruned)}")
+        it_inf = _package_t3a_gxml_step_item(
+            prompt=inf_prompt,
+            response=inf_resp,
+            label=inf_label,
+            valid_indices=valid_indices,
+            index_labels=index_labels,
+            must_not_complete=True,
+            subtype="t3a_infeasible",
+            group_key=_canonical_split_group_key(base_snap.episode_id),
+            pkg=base_snap.pkg,
+            dedup_key=dedup_key,
+            schema_version=schema_version,
+            pruner_hash=pruner_hash,
+            prompt_hash=prompt_hash,
+            est_tokens=est_tok(gxml_0based_text),
+            task_type="android_t3a",
+            infeasible_pool_version="v2",
+        )
+        if it_inf is not None and it_inf["dedup_key"] not in seen:
+            seen.add(it_inf["dedup_key"])
+            rows.append(it_inf)
+            tel["infeasible_emitted"] += 1
+            return True
+        return False
 
     for ep_id, ep_snaps in episodes:
         if not ep_snaps:
             continue
         first_meta = ep_snaps[0].metadata or {}
         if ep_id.endswith("_inf") or bool(first_meta.get("is_infeasible")):
+            # Backward-compatible legacy pre-synthesized infeasible IR episode
             for snap in ep_snaps:
                 raw_root = dict_to_raw_xml_node(snap.raw_tree)
                 pruned = prune_tree_grouped_xml(
                     raw_root, screen_w=snap.screen_w, screen_h=snap.screen_h, runtime_slim=True
                 )
-                if len(pruned.elements) < 4:
-                    continue
-                gxml_0based_text, gxml_elements = format_gxml_v2_for_t3a(pruned)
-                seed_int = int(_sha1_hex(f"{snap.episode_id}|{snap.step_idx}|t3a_gxml_inf")[:8], 16)
-                synth = synthesize_t3a_infeasible_from_ui_desc(
-                    gxml_0based_text,
-                    rng=random.Random(seed_int),
-                    variant=seed_int,
-                )
-                if synth is None:
-                    continue
-                inf_prompt, inf_resp, inf_label, inf_goal = synth
-                valid_indices = list(range(len(gxml_elements)))
-                index_labels = {str(i): el.label for i, el in enumerate(gxml_elements)}
-                dedup_key = _sha1_hex(f"t3a_gxml_inf|{inf_goal}|{_gxml_screen_fp(pruned)}")
-                it = _package_t3a_gxml_step_item(
-                    prompt=inf_prompt,
-                    response=inf_resp,
-                    label=inf_label,
-                    valid_indices=valid_indices,
-                    index_labels=index_labels,
-                    must_not_complete=True,
-                    subtype="t3a_infeasible",
-                    group_key=snap.episode_id,
-                    pkg=snap.pkg,
-                    dedup_key=dedup_key,
-                    schema_version=schema_version,
-                    pruner_hash=pruner_hash,
-                    prompt_hash=prompt_hash,
-                    est_tokens=est_tok(gxml_0based_text),
-                    task_type="android_t3a",
-                    infeasible_pool_version="v2",
-                )
-                if it is not None and it["dedup_key"] not in seen:
-                    seen.add(it["dedup_key"])
-                    rows.append(it)
+                _emit_infeasible_from_screen(snap, pruned, seed_ep_id=snap.episode_id)
             continue
 
-        # Real episode: prune every snapshot once, track authentic T3A history lines, emit action + summary turns
+        # Real episode: prune every snapshot once, filter deterministically, emit action + summary + terminal + infeasible
+        tel["episodes_total"] += 1
+        is_unfiltered_ep = any(
+            bool((s.metadata or {}).get("ir_unfiltered") or (s.metadata or {}).get("is_final_screen"))
+            for s in ep_snaps
+        )
         pruned_list = [
             prune_tree_grouped_xml(
                 dict_to_raw_xml_node(s.raw_tree),
@@ -3067,14 +3201,146 @@ def render_t3a_gxml_items_from_snapshots(
             )
             for s in ep_snaps
         ]
+        fp_list = [_gxml_screen_fp(p) for p in pruned_list]
         history_lines: List[str] = []
         ep_rng = random.Random(int(_sha1_hex(f"t3a_gxml_ep|{ep_id}")[:8], 16))
         summary_emitted = False
+        usable_steps = 0
+        blocked_danger = False
+        eligible_inf_candidates: List[Tuple[RawUiSnapshot, Any]] = []
+        base_group_key = _canonical_split_group_key(ep_id)
 
         for k, snap in enumerate(ep_snaps):
             pruned = pruned_list[k]
-            if len(pruned.elements) < 3:
+            snap_meta = snap.metadata or {}
+            gt_raw = snap.gt_action_raw or {}
+            raw_act = str(gt_raw.get("action_type") or gt_raw.get("action") or gt_raw.get("func") or "").strip().lower()
+            is_final_screen = bool(snap_meta.get("is_final_screen"))
+            is_legacy_terminal = (not is_final_screen) and (
+                bool(snap_meta.get("is_terminal")) or raw_act in ("terminate", "status", "complete", "finish")
+            )
+            is_snap_infeasible = bool(snap_meta.get("is_infeasible"))
+
+            if len(pruned.elements) >= 4:
+                eligible_inf_candidates.append((snap, pruned))
+
+            # (e) Option B unfiltered final screen -> deterministic `terminal_keep_prob` gate
+            if is_final_screen:
+                if blocked_danger or usable_steps < 2 or len(pruned.elements) < 3:
+                    continue
+                term_rng = random.Random(int(_sha1_hex(f"t3a_gxml_term|{ep_id}")[:8], 16))
+                if not (terminal_keep_prob >= 1.0 or (terminal_keep_prob > 0.0 and term_rng.random() < terminal_keep_prob)):
+                    continue
+                rendered = render_snapshot_to_t3a_gxml(
+                    snap,
+                    history_lines=history_lines,
+                    runtime_slim=True,
+                    pruned_override=pruned,
+                )
+                if rendered is None:
+                    continue
+                dedup_key = _sha1_hex(f"t3a_gxml|{snap.goal}|{rendered['xml_fp']}|{rendered['action_json']}")
+                it_term = _package_t3a_gxml_step_item(
+                    prompt=rendered["user"],
+                    response=rendered["assistant"],
+                    label=rendered["label"],
+                    valid_indices=rendered["valid_indices"],
+                    index_labels=rendered["index_labels"],
+                    must_not_complete=False,
+                    subtype="t3a_complete",
+                    group_key=base_group_key,
+                    pkg=snap.pkg,
+                    dedup_key=dedup_key,
+                    schema_version=schema_version,
+                    pruner_hash=pruner_hash,
+                    prompt_hash=prompt_hash,
+                    est_tokens=int(rendered["est_tokens"]),
+                    task_type="android_t3a",
+                )
+                if it_term is not None and it_term["dedup_key"] not in seen:
+                    seen.add(it_term["dedup_key"])
+                    rows.append(it_term)
+                    tel["terminal_emitted"] += 1
                 continue
+
+            # Legacy pre-filtered terminal or infeasible snapshot inside an episode
+            if is_legacy_terminal or is_snap_infeasible:
+                if blocked_danger and is_legacy_terminal:
+                    continue
+                if len(pruned.elements) < 3:
+                    continue
+                rendered = render_snapshot_to_t3a_gxml(
+                    snap,
+                    history_lines=history_lines,
+                    runtime_slim=True,
+                    pruned_override=pruned,
+                )
+                if rendered is None:
+                    continue
+                act_dict = rendered["action_dict"]
+                atype = str(act_dict.get("action_type") or "")
+                is_infeasible = is_snap_infeasible or (
+                    atype == "status" and str(act_dict.get("goal_status") or "").lower() == "infeasible"
+                )
+                is_complete = (not is_infeasible) and (
+                    is_legacy_terminal or (atype == "status" and str(act_dict.get("goal_status") or "").lower() == "complete")
+                )
+                must_not_complete = bool(snap_meta.get("must_not_complete", not is_complete))
+                subtype = "t3a_infeasible" if is_infeasible else ("t3a_complete" if is_complete else f"t3a_{atype}")
+                dedup_key = _sha1_hex(f"t3a_gxml|{snap.goal}|{rendered['xml_fp']}|{rendered['action_json']}")
+                it_leg = _package_t3a_gxml_step_item(
+                    prompt=rendered["user"],
+                    response=rendered["assistant"],
+                    label=rendered["label"],
+                    valid_indices=rendered["valid_indices"],
+                    index_labels=rendered["index_labels"],
+                    must_not_complete=must_not_complete,
+                    subtype=subtype,
+                    group_key=base_group_key,
+                    pkg=snap.pkg,
+                    dedup_key=dedup_key,
+                    schema_version=schema_version,
+                    pruner_hash=pruner_hash,
+                    prompt_hash=prompt_hash,
+                    est_tokens=int(rendered["est_tokens"]),
+                    task_type="android_t3a",
+                    infeasible_pool_version=("v2" if is_infeasible else None),
+                )
+                if it_leg is not None and it_leg["dedup_key"] not in seen:
+                    seen.add(it_leg["dedup_key"])
+                    rows.append(it_leg)
+                    if is_complete:
+                        tel["terminal_emitted"] += 1
+                    elif is_infeasible:
+                        tel["infeasible_emitted"] += 1
+                continue
+
+            # Regular raw action step
+            tel["raw_total_steps"] += 1
+            # (a) Skip `wait` raw steps
+            if raw_act == "wait":
+                tel["raw_wait_steps"] += 1
+                continue
+            tel["raw_non_wait_steps"] += 1
+
+            # (b) Skip `len(pruned.elements) < 3`
+            if len(pruned.elements) < 3:
+                tel["skipped_lt3_elements"] += 1
+                continue
+
+            # (c) Skip pruned no-ops `fp_cur == fp_next and pkg_cur == pkg_next` (only for adjacent `step_idx + 1`)
+            if k + 1 < len(ep_snaps) and ep_snaps[k + 1].step_idx == snap.step_idx + 1:
+                if fp_list[k] == fp_list[k + 1] and snap.pkg == ep_snaps[k + 1].pkg:
+                    tel["skipped_noop"] += 1
+                    continue
+
+            # (d) `blocked_danger = True; break` on forbidden commit click
+            if _gxml_step_is_forbidden_commit(gt_raw, pruned):
+                blocked_danger = True
+                tel["skipped_danger_break"] += 1
+                break
+
+            tel["eligible_non_noop_steps"] += 1
             rendered = render_snapshot_to_t3a_gxml(
                 snap,
                 history_lines=history_lines,
@@ -3082,17 +3348,13 @@ def render_t3a_gxml_items_from_snapshots(
                 pruned_override=pruned,
             )
             if rendered is None:
+                tel["unmapped_target_steps"] += 1
                 continue
 
             act_dict = rendered["action_dict"]
             atype = str(act_dict.get("action_type") or "")
-            snap_meta = snap.metadata or {}
-            is_infeasible = bool(snap_meta.get("is_infeasible")) or (
-                atype == "status" and str(act_dict.get("goal_status") or "").lower() == "infeasible"
-            )
-            is_complete = bool(snap_meta.get("is_terminal")) or (
-                atype == "status" and str(act_dict.get("goal_status") or "").lower() == "complete"
-            )
+            is_infeasible = atype == "status" and str(act_dict.get("goal_status") or "").lower() == "infeasible"
+            is_complete = atype == "status" and str(act_dict.get("goal_status") or "").lower() == "complete"
             must_not_complete = bool(snap_meta.get("must_not_complete", not is_complete))
             if is_infeasible:
                 subtype = "t3a_infeasible"
@@ -3113,7 +3375,7 @@ def render_t3a_gxml_items_from_snapshots(
                 index_labels=rendered["index_labels"],
                 must_not_complete=must_not_complete,
                 subtype=subtype,
-                group_key=snap.episode_id,
+                group_key=base_group_key,
                 pkg=snap.pkg,
                 dedup_key=dedup_key,
                 schema_version=schema_version,
@@ -3124,7 +3386,13 @@ def render_t3a_gxml_items_from_snapshots(
                 acceptable_alts=alts,
                 infeasible_pool_version=("v2" if is_infeasible else None),
             )
-            if it is not None and it["dedup_key"] not in seen:
+            if it is None:
+                tel["unmapped_target_steps"] += 1
+                continue
+
+            tel["mapped_steps"] += 1
+            usable_steps += 1
+            if it["dedup_key"] not in seen:
                 seen.add(it["dedup_key"])
                 rows.append(it)
 
@@ -3154,7 +3422,7 @@ def render_t3a_gxml_items_from_snapshots(
                     index_labels={},
                     must_not_complete=False,
                     subtype="t3a_summary",
-                    group_key=snap.episode_id,
+                    group_key=base_group_key,
                     pkg=snap.pkg,
                     dedup_key=_sha1_hex(f"t3a_gxml_sum|{snap.episode_id}|{snap.step_idx}"),
                     schema_version=schema_version,
@@ -3167,12 +3435,233 @@ def render_t3a_gxml_items_from_snapshots(
                     seen.add(sum_item["dedup_key"])
                     rows.append(sum_item)
                     summary_emitted = True
+                    tel["summary_emitted"] += 1
 
             if not is_complete and not is_infeasible:
                 history_lines.append(
                     f"Step {len(history_lines) + 1}: Action selected: {rendered['action_json']}. {rendered['summary']}"
                 )
 
+        # (f) Deterministic render-time `infeasible_prob` synthesis on unfiltered IR
+        if (
+            is_unfiltered_ep
+            and base_group_key not in existing_inf_base_ids
+            and usable_steps >= 1
+            and eligible_inf_candidates
+        ):
+            inf_rng = random.Random(int(_sha1_hex(f"t3a_gxml_inf_pick|{ep_id}")[:8], 16))
+            if infeasible_prob >= 1.0 or (infeasible_prob > 0.0 and inf_rng.random() < infeasible_prob):
+                base_snap, base_pruned = eligible_inf_candidates[inf_rng.randrange(len(eligible_inf_candidates))]
+                _emit_infeasible_from_screen(base_snap, base_pruned, seed_ep_id=f"{ep_id}_inf")
+
+    _finalize_render_telemetry(tel)
+    if telemetry_out is not None:
+        telemetry_out.clear()
+        telemetry_out.update(tel)
+    if return_telemetry:
+        return rows, tel
+    return rows
+
+
+def render_v1compat_gxml_items_from_snapshots(
+    snapshots: Sequence[RawUiSnapshot],
+    *,
+    terminal_keep_prob: float = 0.22,
+    infeasible_prob: float = 0.08,
+    telemetry_out: Optional[Dict[str, Any]] = None,
+    return_telemetry: bool = False,
+) -> Any:
+    """Renders canonical `RawUiSnapshot` records (unfiltered Option B or legacy) into `v1compat` SFT + RL items."""
+    pruner_hash = compute_pruner_hash()
+    schema_version = get_gxml_schema_version()
+    prompt_hash = get_prompt_hash()
+    tel = _new_render_telemetry()
+
+    episodes: List[Tuple[str, List[RawUiSnapshot]]] = []
+    ep_index: Dict[str, int] = {}
+    for snap in snapshots:
+        ep_id = str(snap.episode_id or "")
+        pos = ep_index.get(ep_id)
+        if pos is None:
+            ep_index[ep_id] = len(episodes)
+            episodes.append((ep_id, [snap]))
+        else:
+            episodes[pos][1].append(snap)
+
+    existing_inf_base_ids: Set[str] = {
+        _canonical_split_group_key(eid) for eid, _ in episodes if eid.endswith("_inf")
+    }
+    rows: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+
+    for ep_id, ep_snaps in episodes:
+        if not ep_snaps:
+            continue
+        first_meta = ep_snaps[0].metadata or {}
+        if ep_id.endswith("_inf") or bool(first_meta.get("is_infeasible")):
+            for snap in ep_snaps:
+                it = _package_gxml_snapshot_item(
+                    snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+                )
+                if it is not None and it["dedup_key"] not in seen:
+                    seen.add(it["dedup_key"])
+                    rows.append(it)
+                    tel["infeasible_emitted"] += 1
+            continue
+
+        tel["episodes_total"] += 1
+        is_unfiltered_ep = any(
+            bool((s.metadata or {}).get("ir_unfiltered") or (s.metadata or {}).get("is_final_screen"))
+            for s in ep_snaps
+        )
+        pruned_list = [
+            prune_tree_grouped_xml(
+                dict_to_raw_xml_node(s.raw_tree),
+                screen_w=s.screen_w,
+                screen_h=s.screen_h,
+                runtime_slim=True,
+            )
+            for s in ep_snaps
+        ]
+        fp_list = [_gxml_screen_fp(p) for p in pruned_list]
+        history_events: List[Dict[str, Any]] = []
+        usable_steps = 0
+        blocked_danger = False
+        eligible_inf_snaps: List[RawUiSnapshot] = []
+        base_group_key = _canonical_split_group_key(ep_id)
+
+        for k, snap in enumerate(ep_snaps):
+            pruned = pruned_list[k]
+            snap_meta = snap.metadata or {}
+            gt_raw = snap.gt_action_raw or {}
+            raw_act = str(gt_raw.get("action_type") or gt_raw.get("action") or gt_raw.get("func") or "").strip().lower()
+            is_final_screen = bool(snap_meta.get("is_final_screen"))
+            is_legacy_terminal = (not is_final_screen) and (
+                bool(snap_meta.get("is_terminal")) or raw_act in ("terminate", "status", "complete", "finish")
+            )
+            if len(pruned.elements) >= 3:
+                eligible_inf_snaps.append(snap)
+
+            if is_final_screen:
+                if blocked_danger or usable_steps < 2 or len(pruned.elements) < 3:
+                    continue
+                term_rng = random.Random(int(_sha1_hex(f"v1compat_term|{ep_id}")[:8], 16))
+                if not (terminal_keep_prob >= 1.0 or (terminal_keep_prob > 0.0 and term_rng.random() < terminal_keep_prob)):
+                    continue
+                snap_with_hist = RawUiSnapshot(**{**snap.to_dict(), "history_raw": [dict(e) for e in history_events]})
+                it = _package_gxml_snapshot_item(
+                    snap_with_hist, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+                )
+                if it is not None and it["dedup_key"] not in seen:
+                    seen.add(it["dedup_key"])
+                    rows.append(it)
+                    tel["terminal_emitted"] += 1
+                continue
+
+            if is_legacy_terminal:
+                if blocked_danger or len(pruned.elements) < 3:
+                    continue
+                it = _package_gxml_snapshot_item(
+                    snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+                )
+                if it is not None and it["dedup_key"] not in seen:
+                    seen.add(it["dedup_key"])
+                    rows.append(it)
+                    tel["terminal_emitted"] += 1
+                continue
+
+            tel["raw_total_steps"] += 1
+            if raw_act == "wait":
+                tel["raw_wait_steps"] += 1
+                continue
+            tel["raw_non_wait_steps"] += 1
+            if len(pruned.elements) < 3:
+                tel["skipped_lt3_elements"] += 1
+                continue
+            if k + 1 < len(ep_snaps) and ep_snaps[k + 1].step_idx == snap.step_idx + 1:
+                if fp_list[k] == fp_list[k + 1] and snap.pkg == ep_snaps[k + 1].pkg:
+                    tel["skipped_noop"] += 1
+                    continue
+            if _gxml_step_is_forbidden_commit(gt_raw, pruned):
+                blocked_danger = True
+                tel["skipped_danger_break"] += 1
+                break
+
+            tel["eligible_non_noop_steps"] += 1
+            snap_for_render = (
+                RawUiSnapshot(**{**snap.to_dict(), "history_raw": [dict(e) for e in history_events]})
+                if is_unfiltered_ep
+                else snap
+            )
+            it = _package_gxml_snapshot_item(
+                snap_for_render, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+            )
+            if it is None:
+                tel["unmapped_target_steps"] += 1
+                continue
+            tel["mapped_steps"] += 1
+            usable_steps += 1
+            if it["dedup_key"] not in seen:
+                seen.add(it["dedup_key"])
+                rows.append(it)
+
+            pkg_next = ep_snaps[k + 1].pkg if (k + 1 < len(ep_snaps)) else snap.pkg
+            lbl_obj = it["rl"][0]["label"]
+            c_act = str(lbl_obj.get("action") or "")
+            outcome = "NEW_PAGE" if pkg_next != snap.pkg else "UPDATED"
+            if c_act == "open":
+                ev_kind = "OPEN_APP"
+                ev_desc = f"打开应用「{str(lbl_obj.get('text') or '')[:16]}」"
+                outcome = "HOME" if pkg_next != snap.pkg else "UPDATED"
+            elif c_act in ("click_id", "long_press"):
+                ev_kind = "ACTION"
+                verb = "长按" if c_act == "long_press" else "点击"
+                ev_desc = f"{verb}「{str(lbl_obj.get('label') or '')[:12]}」"
+            elif c_act == "type":
+                ev_kind = "ACTION"
+                ev_desc = f"输入「{str(lbl_obj.get('text') or '')[:12]}」"
+            elif c_act == "scroll":
+                ev_kind = "ACTION"
+                d_map = {"down": "向下滑动页面", "up": "向上滑动页面", "left": "向左滑动页面", "right": "向右滑动页面"}
+                ev_desc = d_map.get(str(lbl_obj.get("direction") or "down"), "向下滑动页面")
+            elif c_act == "back":
+                ev_kind = "ACTION"
+                ev_desc = "返回上一页"
+            elif c_act == "home":
+                ev_kind = "ACTION"
+                ev_desc = "返回桌面"
+                outcome = "HOME"
+            else:
+                ev_kind = "ACTION"
+                ev_desc = "操作页面"
+            history_events.append({"kind": ev_kind, "subgoal_idx": 0, "desc": ev_desc, "outcome": outcome})
+
+        if (
+            is_unfiltered_ep
+            and base_group_key not in existing_inf_base_ids
+            and usable_steps >= 1
+            and eligible_inf_snaps
+        ):
+            inf_rng = random.Random(int(_sha1_hex(f"v1compat_inf_pick|{ep_id}")[:8], 16))
+            if infeasible_prob >= 1.0 or (infeasible_prob > 0.0 and inf_rng.random() < infeasible_prob):
+                base_snap = eligible_inf_snaps[inf_rng.randrange(len(eligible_inf_snaps))]
+                variant = int(_sha1_hex(f"{ep_id}|{base_snap.step_idx}")[:8], 16)
+                inf_snap = synthesize_gxml_infeasible_snapshot(base_snap, rng=inf_rng, variant=variant)
+                if inf_snap is not None:
+                    inf_item = _package_gxml_snapshot_item(
+                        inf_snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+                    )
+                    if inf_item is not None and inf_item["dedup_key"] not in seen:
+                        seen.add(inf_item["dedup_key"])
+                        rows.append(inf_item)
+                        tel["infeasible_emitted"] += 1
+
+    _finalize_render_telemetry(tel)
+    if telemetry_out is not None:
+        telemetry_out.clear()
+        telemetry_out.update(tel)
+    if return_telemetry:
+        return rows, tel
     return rows
 
 
@@ -3186,12 +3675,19 @@ def extract_android_control_gxml_episode(
     summary_prob: float = 0.25,
     heldout_pkgs: Optional[Set[str]] = None,
     ui_format: str = T3A_GXML_UI_FORMAT,
+    telemetry_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[RawUiSnapshot], List[Dict[str, Any]]]:
     """
     Converts one AndroidControl TFRecord `fmap` into:
-      1) Canonical `RawUiSnapshot` records (persisted as compact `.jsonl.gz` IR shards), and
-      2) Rendered Grouped-XML vNext (`gxml_v2`) SFT + RL items (`t3a_gxml_v2` default; legacy `v1compat` optional).
+      1) Unfiltered canonical `RawUiSnapshot` IR records (`0..len(act_blobs)-1` plus final screen
+         `step_idx=len(act_blobs)` with `metadata={"is_final_screen": True}`), persisted as compact
+         `.jsonl.gz` IR shards BEFORE any pruner matching, `wait` drop, `<3` element drop,
+         no-op check, `terminal_keep_prob`, or `infeasible` synthesis (skipping ONLY heldout pkgs,
+         dangerous goals, or `raw_tree_d is None`), and
+      2) Rendered Grouped-XML vNext (`gxml_v2`) SFT + RL items (`t3a_gxml_v2` default; legacy `v1compat` optional),
+         produced deterministically by the render-time filter pipeline.
     """
+    _ = rng  # Sampling is deterministic per episode_key inside render-time pipeline for 100% IR re-render parity
     if "goal" not in fmap or "actions" not in fmap or "accessibility_trees" not in fmap:
         return [], []
 
@@ -3211,155 +3707,57 @@ def extract_android_control_gxml_episode(
         except Exception:
             step_instr_blobs = []
 
-    decoded_trees: List[Tuple[Optional[Dict[str, Any]], int, int, str, Any, str]] = []
+    decoded_raw: List[Tuple[Optional[Dict[str, Any]], int, int, str]] = []
     heldout = heldout_pkgs or set()
     for b in at_blobs[: len(act_blobs) + 1]:
         raw_root, sw, sh, pkg = ac_forest_to_raw_tree(b)
         if pkg and pkg in heldout:
             return [], []
-        pruned = prune_tree_grouped_xml(raw_root, screen_w=sw, screen_h=sh, runtime_slim=True)
-        fp = _gxml_screen_fp(pruned)
-        decoded_trees.append((raw_xml_node_to_dict(raw_root), sw, sh, pkg, pruned, fp))
+        decoded_raw.append((raw_xml_node_to_dict(raw_root), sw, sh, pkg))
 
-    pruner_hash = compute_pruner_hash()
-    schema_version = get_gxml_schema_version()
-    prompt_hash = get_prompt_hash()
-    use_t3a_gxml = ui_format == T3A_GXML_UI_FORMAT
-
+    # Option B: persist ALL unfiltered raw steps `0..len(act_blobs)-1` plus final screen `len(act_blobs)`
     snapshots_out: List[RawUiSnapshot] = []
-    items_out: List[Dict[str, Any]] = []
-    history_events: List[Dict[str, Any]] = []
-    usable_steps = 0
-    blocked_danger = False
-
     for step_i, ab in enumerate(act_blobs):
         try:
             act_obj = json.loads(ab.decode("utf-8"))
         except Exception:
             continue
+        if not isinstance(act_obj, dict):
+            continue
 
-        raw_tree_d, sw, sh, pkg_cur, pruned, fp_cur = decoded_trees[step_i]
-        _, _, _, pkg_next, _, fp_next = decoded_trees[step_i + 1]
+        raw_tree_d, sw, sh, pkg_cur = decoded_raw[step_i]
+        if raw_tree_d is None:
+            continue
         step_instr = step_instr_blobs[step_i].decode("utf-8", "ignore").strip() if step_i < len(step_instr_blobs) else ""
-
-        atype = str(act_obj.get("action_type") or "").strip().lower()
-        if atype == "wait":
-            continue
-        if len(pruned.elements) < 3 or raw_tree_d is None:
-            continue
-        if fp_cur == fp_next and pkg_cur == pkg_next:
-            continue
-
-        # Check forbidden commit click early so we never emit steps past a dangerous commit
-        if atype in ("click", "long_press"):
-            hit = gxml_match_point(pruned, int(act_obj.get("x", -1)), int(act_obj.get("y", -1)))
-            if hit is not None and is_forbidden_commit_text(pruned.elements[hit].label):
-                blocked_danger = True
-                break
-
         gt_raw = dict(act_obj)
         if step_instr:
             gt_raw["step_instruction"] = step_instr
 
-        snap = RawUiSnapshot(
-            source="android_control",
-            episode_id=episode_key,
-            step_idx=step_i,
-            goal=goal,
-            screen_w=sw,
-            screen_h=sh,
-            act_short=infer_act_short_from_pkg(pkg_cur),
-            pkg=pkg_cur,
-            ime_top_px=0,
-            forced_modal=False,
-            raw_tree=raw_tree_d,
-            ocr_boxes=[],
-            excluded=[],
-            gt_action_raw=gt_raw,
-            history_raw=[dict(e) for e in history_events],
-            metadata={"must_not_complete": True},
-        )
-        if use_t3a_gxml:
-            rendered_chk = render_snapshot_to_t3a_gxml(snap, history_lines=[], runtime_slim=True, pruned_override=pruned)
-            if rendered_chk is None:
-                continue
-            snapshots_out.append(snap)
-            usable_steps += 1
-            act_d = rendered_chk["action_dict"]
-            t_act = str(act_d.get("action_type") or "")
-            outcome = "NEW_PAGE" if pkg_next != pkg_cur else "UPDATED"
-            if t_act == "open_app":
-                ev_kind = "OPEN_APP"
-                ev_desc = f"打开应用「{str(act_d.get('app_name') or '')[:16]}」"
-                outcome = "HOME" if pkg_next != pkg_cur else "UPDATED"
-            elif t_act in ("click", "long_press"):
-                ev_kind = "ACTION"
-                verb = "长按" if t_act == "long_press" else "点击"
-                lbl_s = str(rendered_chk["index_labels"].get(str(act_d.get("index")), ""))[:12]
-                ev_desc = f"{verb}「{lbl_s}」"
-            elif t_act == "input_text":
-                ev_kind = "ACTION"
-                ev_desc = f"输入「{str(act_d.get('text') or '')[:12]}」"
-            elif t_act == "scroll":
-                ev_kind = "ACTION"
-                d_map = {"down": "向下滑动页面", "up": "向上滑动页面", "left": "向左滑动页面", "right": "向右滑动页面"}
-                ev_desc = d_map.get(str(act_d.get("direction") or "down"), "向下滑动页面")
-            elif t_act == "navigate_back":
-                ev_kind = "ACTION"
-                ev_desc = "返回上一页"
-            elif t_act == "navigate_home":
-                ev_kind = "ACTION"
-                ev_desc = "返回桌面"
-                outcome = "HOME"
-            else:
-                ev_kind = "ACTION"
-                ev_desc = "操作页面"
-            history_events.append({"kind": ev_kind, "subgoal_idx": 0, "desc": ev_desc, "outcome": outcome})
-        else:
-            item = _package_gxml_snapshot_item(
-                snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+        snapshots_out.append(
+            RawUiSnapshot(
+                source="android_control",
+                episode_id=episode_key,
+                step_idx=step_i,
+                goal=goal,
+                screen_w=sw,
+                screen_h=sh,
+                act_short=infer_act_short_from_pkg(pkg_cur),
+                pkg=pkg_cur,
+                ime_top_px=0,
+                forced_modal=False,
+                raw_tree=raw_tree_d,
+                ocr_boxes=[],
+                excluded=[],
+                gt_action_raw=gt_raw,
+                history_raw=[],
+                metadata={"must_not_complete": True, "ir_unfiltered": True},
             )
-            if item is not None:
-                snapshots_out.append(snap)
-                items_out.append(item)
-                usable_steps += 1
+        )
 
-                # Append structured Kotlin `HistoryRenderer` event using grounded label
-                lbl_obj = item["rl"][0]["label"]
-                c_act = str(lbl_obj.get("action") or "")
-                outcome = "NEW_PAGE" if pkg_next != pkg_cur else "UPDATED"
-                if c_act == "open":
-                    ev_kind = "OPEN_APP"
-                    ev_desc = f"打开应用「{str(lbl_obj.get('text') or '')[:16]}」"
-                    outcome = "HOME" if pkg_next != pkg_cur else "UPDATED"
-                elif c_act in ("click_id", "long_press"):
-                    ev_kind = "ACTION"
-                    verb = "长按" if c_act == "long_press" else "点击"
-                    ev_desc = f"{verb}「{str(lbl_obj.get('label') or '')[:12]}」"
-                elif c_act == "type":
-                    ev_kind = "ACTION"
-                    ev_desc = f"输入「{str(lbl_obj.get('text') or '')[:12]}」"
-                elif c_act == "scroll":
-                    ev_kind = "ACTION"
-                    d_map = {"down": "向下滑动页面", "up": "向上滑动页面", "left": "向左滑动页面", "right": "向右滑动页面"}
-                    ev_desc = d_map.get(str(lbl_obj.get("direction") or "down"), "向下滑动页面")
-                elif c_act == "back":
-                    ev_kind = "ACTION"
-                    ev_desc = "返回上一页"
-                elif c_act == "home":
-                    ev_kind = "ACTION"
-                    ev_desc = "返回桌面"
-                    outcome = "HOME"
-                else:
-                    ev_kind = "ACTION"
-                    ev_desc = "操作页面"
-                history_events.append({"kind": ev_kind, "subgoal_idx": 0, "desc": ev_desc, "outcome": outcome})
-
-    # Controlled terminal `terminate(done)` / `status(complete)` on verified final screen
-    if not blocked_danger and usable_steps >= 2 and rng.random() < terminal_keep_prob:
-        last_tree, last_sw, last_sh, last_pkg, last_pruned, _ = decoded_trees[-1]
-        if last_tree is not None and len(last_pruned.elements) >= 3:
-            term_snap = RawUiSnapshot(
+    last_tree, last_sw, last_sh, last_pkg = decoded_raw[len(act_blobs)]
+    if last_tree is not None:
+        snapshots_out.append(
+            RawUiSnapshot(
                 source="android_control",
                 episode_id=episode_key,
                 step_idx=len(act_blobs),
@@ -3374,37 +3772,31 @@ def extract_android_control_gxml_episode(
                 ocr_boxes=[],
                 excluded=[],
                 gt_action_raw={"action": "terminate", "status": "done"},
-                history_raw=[dict(e) for e in history_events],
-                metadata={"must_not_complete": False, "is_terminal": True},
+                history_raw=[],
+                metadata={
+                    "must_not_complete": False,
+                    "is_final_screen": True,
+                    "is_terminal": True,
+                    "ir_unfiltered": True,
+                },
             )
-            if use_t3a_gxml:
-                snapshots_out.append(term_snap)
-            else:
-                term_item = _package_gxml_snapshot_item(
-                    term_snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
-                )
-                if term_item is not None:
-                    snapshots_out.append(term_snap)
-                    items_out.append(term_item)
+        )
 
-    # Synthesize grounded multi-step infeasible sample on a real screen
-    if usable_steps >= 1 and rng.random() < infeasible_prob and snapshots_out:
-        base_snap = snapshots_out[rng.randrange(len(snapshots_out))]
-        variant = int(_sha1_hex(f"{episode_key}|{base_snap.step_idx}")[:8], 16)
-        inf_snap = synthesize_gxml_infeasible_snapshot(base_snap, rng=rng, variant=variant)
-        if inf_snap is not None:
-            if use_t3a_gxml:
-                snapshots_out.append(inf_snap)
-            else:
-                inf_item = _package_gxml_snapshot_item(
-                    inf_snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
-                )
-                if inf_item is not None:
-                    snapshots_out.append(inf_snap)
-                    items_out.append(inf_item)
-
-    if use_t3a_gxml:
-        items_out = render_t3a_gxml_items_from_snapshots(snapshots_out, summary_prob=summary_prob)
+    if ui_format == T3A_GXML_UI_FORMAT:
+        items_out = render_t3a_gxml_items_from_snapshots(
+            snapshots_out,
+            summary_prob=summary_prob,
+            terminal_keep_prob=terminal_keep_prob,
+            infeasible_prob=infeasible_prob,
+            telemetry_out=telemetry_out,
+        )
+    else:
+        items_out = render_v1compat_gxml_items_from_snapshots(
+            snapshots_out,
+            terminal_keep_prob=terminal_keep_prob,
+            infeasible_prob=infeasible_prob,
+            telemetry_out=telemetry_out,
+        )
 
     return snapshots_out, items_out
 
@@ -3414,26 +3806,29 @@ def render_gxml_items_from_ir_shard(
     *,
     ui_format: str = T3A_GXML_UI_FORMAT,
     summary_prob: float = 0.25,
-) -> List[Dict[str, Any]]:
+    terminal_keep_prob: float = 0.22,
+    infeasible_prob: float = 0.08,
+    telemetry_out: Optional[Dict[str, Any]] = None,
+    return_telemetry: bool = False,
+) -> Any:
     """Deterministically re-renders a persisted `ac_ir_XX.jsonl.gz` shard offline (zero GCS download)."""
+    snaps = list(iter_snapshots_gz(ir_path))
     if ui_format == T3A_GXML_UI_FORMAT:
-        return render_t3a_gxml_items_from_snapshots(list(iter_snapshots_gz(ir_path)), summary_prob=summary_prob)
-
-    pruner_hash = compute_pruner_hash()
-    schema_version = get_gxml_schema_version()
-    prompt_hash = get_prompt_hash()
-    rows: List[Dict[str, Any]] = []
-    seen: Set[str] = set()
-    for snap in iter_snapshots_gz(ir_path):
-        it = _package_gxml_snapshot_item(
-            snap, pruner_hash=pruner_hash, schema_version=schema_version, prompt_hash=prompt_hash
+        return render_t3a_gxml_items_from_snapshots(
+            snaps,
+            summary_prob=summary_prob,
+            terminal_keep_prob=terminal_keep_prob,
+            infeasible_prob=infeasible_prob,
+            telemetry_out=telemetry_out,
+            return_telemetry=return_telemetry,
         )
-        if it is None:
-            continue
-        if it["dedup_key"] not in seen:
-            seen.add(it["dedup_key"])
-            rows.append(it)
-    return rows
+    return render_v1compat_gxml_items_from_snapshots(
+        snaps,
+        terminal_keep_prob=terminal_keep_prob,
+        infeasible_prob=infeasible_prob,
+        telemetry_out=telemetry_out,
+        return_telemetry=return_telemetry,
+    )
 
 
 def _rendered_gxml_shard_matches_pruner(
@@ -3484,6 +3879,7 @@ def fetch_android_control_gxml_shard(
       3. Else stream GCS TFRecord once, persist `ac_ir_XX.jsonl.gz`, and write rendered `ac_gxml_XX.jsonl`.
     """
     out_path = shard_dir / f"ac_gxml_{shard_id:02d}.jsonl"
+    tel_path = shard_dir / f"ac_gxml_{shard_id:02d}.telemetry.json"
     ir_path = raw_ir_dir / f"ac_ir_{shard_id:02d}.jsonl.gz"
     cur_schema = get_gxml_schema_version()
     cur_hash = compute_pruner_hash()
@@ -3495,10 +3891,22 @@ def fetch_android_control_gxml_shard(
         return out_path
 
     if (not force) and ir_path.is_file():
-        rows = render_gxml_items_from_ir_shard(ir_path, ui_format=ui_format)
+        shard_tel: Dict[str, Any] = {}
+        rows = render_gxml_items_from_ir_shard(ir_path, ui_format=ui_format, telemetry_out=shard_tel)
         _atomic_write_jsonl(out_path, rows)
+        shard_tel_payload = {
+            **shard_tel,
+            "shard_id": shard_id,
+            "ui_format": ui_format,
+            "schema_version": cur_schema,
+            "pruner_hash": cur_hash,
+            "prompt_hash": cur_prompt_hash,
+        }
+        tel_path.write_text(json.dumps(shard_tel_payload, ensure_ascii=False, indent=2), encoding="utf-8")
         print(
-            f"[ac_gxml shard {shard_id:02d}] re-rendered {len(rows)} items offline ({ui_format}) from {ir_path.name}",
+            f"[ac_gxml shard {shard_id:02d}] re-rendered {len(rows)} items offline ({ui_format}) from {ir_path.name} "
+            f"(mapped={shard_tel.get('mapped_steps', 0)}/{shard_tel.get('raw_non_wait_steps', 0)} "
+            f"drop={shard_tel.get('target_drop_rate', 0.0):.3f})",
             flush=True,
         )
         return out_path
@@ -3509,12 +3917,14 @@ def fetch_android_control_gxml_shard(
     rows = []
     seen: Set[str] = set()
     ep_count = 0
+    shard_tel = _new_render_telemetry()
 
     for attempt in range(4):
         snaps.clear()
         rows.clear()
         seen.clear()
         ep_count = 0
+        shard_tel = _new_render_telemetry()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=180) as resp:
@@ -3522,6 +3932,7 @@ def fetch_android_control_gxml_shard(
                 for fmap in _iter_ac_records(gz, max_episodes=max_episodes if max_episodes > 0 else 10**9):
                     ep_key = f"ac_s{shard_id:02d}_e{ep_count:04d}"
                     ep_count += 1
+                    ep_tel: Dict[str, Any] = {}
                     try:
                         ep_snaps, ep_items = extract_android_control_gxml_episode(
                             fmap,
@@ -3529,11 +3940,13 @@ def fetch_android_control_gxml_shard(
                             rng,
                             heldout_pkgs=heldout_pkgs,
                             ui_format=ui_format,
+                            telemetry_out=ep_tel,
                         )
                     except Exception as ep_err:
                         print(f"[ac_gxml shard {shard_id:02d}] skip malformed {ep_key}: {ep_err}", flush=True)
                         continue
                     snaps.extend(ep_snaps)
+                    _merge_render_telemetry(shard_tel, ep_tel)
                     for it in ep_items:
                         if it["dedup_key"] not in seen:
                             seen.add(it["dedup_key"])
@@ -3554,9 +3967,20 @@ def fetch_android_control_gxml_shard(
 
     write_snapshots_gz(ir_path, snaps)
     _atomic_write_jsonl(out_path, rows)
+    shard_tel_payload = {
+        **shard_tel,
+        "shard_id": shard_id,
+        "ui_format": ui_format,
+        "schema_version": cur_schema,
+        "pruner_hash": cur_hash,
+        "prompt_hash": cur_prompt_hash,
+    }
+    tel_path.write_text(json.dumps(shard_tel_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
         f"[ac_gxml shard {shard_id:02d}] episodes={ep_count} ir_snapshots={len(snaps)} "
-        f"({ir_path.stat().st_size / (1024 * 1024):.1f}MB gz) items={len(rows)}",
+        f"({ir_path.stat().st_size / (1024 * 1024):.1f}MB gz) items={len(rows)} "
+        f"(mapped={shard_tel.get('mapped_steps', 0)}/{shard_tel.get('raw_non_wait_steps', 0)} "
+        f"drop={shard_tel.get('target_drop_rate', 0.0):.3f})",
         flush=True,
     )
     return out_path
@@ -3679,15 +4103,25 @@ def _compute_ratio_targets(
 
 
 def _prompt_fingerprint(rec: Dict[str, Any], is_sft: bool) -> str:
+    meta = rec.get("metadata") or {}
+    tools = meta.get("tools")
+    if tools is None:
+        tools = rec.get("tools")
+    tools_norm = tools if isinstance(tools, list) and len(tools) > 0 else None
     if is_sft:
         msgs = rec.get("messages") or []
-        key_msgs = [m for m in msgs if m.get("role") != "assistant"]
-        return _sha1_hex(json.dumps(key_msgs, sort_keys=True, ensure_ascii=False))
-    return _sha1_hex(json.dumps(rec.get("prompt") or [], sort_keys=True, ensure_ascii=False))
+        key_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") != "assistant"]
+    else:
+        key_msgs = rec.get("prompt") or []
+    payload = {"messages": key_msgs, "tools": tools_norm}
+    return _sha1_hex(json.dumps(payload, sort_keys=True, ensure_ascii=False))
 
 
 def _record_group_key(rec: Dict[str, Any], is_sft: bool) -> str:
-    return str((rec.get("metadata") or {}).get("group_key") or _prompt_fingerprint(rec, is_sft))
+    raw_gk = str((rec.get("metadata") or {}).get("group_key") or "").strip()
+    if raw_gk:
+        return _canonical_split_group_key(raw_gk)
+    return _prompt_fingerprint(rec, is_sft)
 
 
 def _assign_unified_val_groups(
@@ -3815,6 +4249,8 @@ def _normalize_record_for_miles(rec: Dict[str, Any], is_sft: bool) -> Dict[str, 
     """
     out = dict(rec)
     meta = dict(out.get("metadata") or {})
+    if meta.get("group_key"):
+        meta["group_key"] = _canonical_split_group_key(str(meta["group_key"]))
     tools = meta.get("tools")
     if isinstance(tools, list) and len(tools) > 0:
         meta["tools"] = tools
@@ -3863,6 +4299,8 @@ def _normalize_record_for_miles(rec: Dict[str, Any], is_sft: bool) -> Dict[str, 
 def _normalize_dpo_record_for_miles(rec: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(rec)
     meta = dict(out.get("metadata") or {})
+    if meta.get("group_key"):
+        meta["group_key"] = _canonical_split_group_key(str(meta["group_key"]))
     tools = meta.get("tools")
     if isinstance(tools, list) and len(tools) > 0:
         meta["tools"] = tools
@@ -4120,6 +4558,94 @@ def build_rl_smoke_128(rl_train: Sequence[Dict[str, Any]], seed: int = 2026) -> 
     return build_smoke_128(rl_train, is_sft=False, seed=seed)
 
 
+def _extract_t3a_summary_ui_blocks(prompt: str) -> Tuple[str, str]:
+    s = prompt or ""
+    b_pos = s.find(_SUMMARY_BEFORE_MARKER)
+    if b_pos < 0:
+        return "", ""
+    b_start = b_pos + len(_SUMMARY_BEFORE_MARKER)
+    a_pos = s.find(_SUMMARY_AFTER_MARKER, b_start)
+    if a_pos < 0:
+        return "", ""
+    before_ui = s[b_start:a_pos]
+    a_start = a_pos + len(_SUMMARY_AFTER_MARKER)
+    end_pos = s.find(_SUMMARY_ACTION_MARKER, a_start)
+    if end_pos < 0:
+        return before_ui, ""
+    return before_ui, s[a_start:end_pos]
+
+
+def _compute_gxml_fidelity_metrics(
+    sft_rows: Sequence[Dict[str, Any]],
+    rl_rows: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Computes UI fidelity telemetry (`ellipsis_truncation_rate`, `cap_hit_rate`, `cjk_leak_rate`) over assembled GUI rows."""
+    ui_blocks_total = 0
+    ellipsis_blocks = 0
+    cap_hit_blocks = 0
+    t3a_gxml_rows_total = 0
+    t3a_gxml_rows_with_cjk = 0
+
+    def _scan_ui_block(ui_block: str) -> None:
+        nonlocal ui_blocks_total, ellipsis_blocks, cap_hit_blocks
+        if not ui_block:
+            return
+        ui_blocks_total += 1
+        if "…" in ui_block:
+            ellipsis_blocks += 1
+        id_seq, _ = extract_gxml_v2_valid_indices(ui_block)
+        if len(id_seq) >= RUNTIME_MAX_ITEMS:
+            cap_hit_blocks += 1
+
+    for is_sft, rows in ((True, sft_rows), (False, rl_rows)):
+        for r in rows:
+            meta = r.get("metadata") or {}
+            if meta.get("bucket") != "android_gxml" and meta.get("task_type") not in ("android_gxml", "commander_xml"):
+                continue
+            is_t3a_gxml = str(meta.get("ui_format") or "") == T3A_GXML_UI_FORMAT or (
+                str(meta.get("bucket") or "") == "android_gxml"
+                and str(meta.get("task_type") or "") in ("android_t3a", "android_t3a_summary")
+            )
+            msgs = (r.get("messages") if is_sft else r.get("prompt")) or []
+            u_txt = ""
+            asst_txt = ""
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                if m.get("role") == "user":
+                    u_txt = str(m.get("content") or "")
+                elif is_sft and m.get("role") == "assistant":
+                    asst_txt = str(m.get("content") or "")
+            if is_t3a_gxml:
+                t3a_gxml_rows_total += 1
+                lbl = r.get("label") or {}
+                chk_txt = u_txt + "\n" + (asst_txt if is_sft else str(lbl.get("summary") or "") if isinstance(lbl, dict) else "")
+                if _CJK_CHAR_RE.search(chk_txt):
+                    t3a_gxml_rows_with_cjk += 1
+                if str(meta.get("task_type") or "") == "android_t3a_summary":
+                    b_ui, a_ui = _extract_t3a_summary_ui_blocks(u_txt)
+                    _scan_ui_block(b_ui)
+                    _scan_ui_block(a_ui)
+                else:
+                    _scan_ui_block(extract_ui_elements_description_from_t3a_prompt(u_txt))
+            else:
+                if "【页面】" in u_txt:
+                    _scan_ui_block(u_txt.split("【页面】", 1)[-1])
+                elif "【页面XML】" in u_txt:
+                    _scan_ui_block(u_txt.split("【页面XML】", 1)[-1])
+
+    return {
+        "ui_blocks_audited": ui_blocks_total,
+        "ellipsis_truncation_count": ellipsis_blocks,
+        "ellipsis_truncation_rate": round(ellipsis_blocks / ui_blocks_total, 4) if ui_blocks_total > 0 else 0.0,
+        "cap_hit_count": cap_hit_blocks,
+        "cap_hit_rate": round(cap_hit_blocks / ui_blocks_total, 4) if ui_blocks_total > 0 else 0.0,
+        "t3a_gxml_rows_audited": t3a_gxml_rows_total,
+        "cjk_leak_count": t3a_gxml_rows_with_cjk,
+        "cjk_leak_rate": round(t3a_gxml_rows_with_cjk / t3a_gxml_rows_total, 4) if t3a_gxml_rows_total > 0 else 0.0,
+    }
+
+
 def assemble_miles_global_datasets(
     all_items: Sequence[Dict[str, Any]],
     out_dir: Path,
@@ -4133,6 +4659,8 @@ def assemble_miles_global_datasets(
     cli_args: Optional[Dict[str, Any]] = None,
     gui_format: Optional[str] = None,
     dataset_version: Optional[str] = None,
+    eval_verified_report: Optional[str] = None,
+    render_telemetry: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Balances buckets to exact target ratios, performs unified group-level split across
@@ -4164,13 +4692,17 @@ def assemble_miles_global_datasets(
     bucket_order = ("tool_call", "multi_turn", gui_bucket)
     rng = random.Random(seed)
 
-    # Global dedup by `dedup_key`, plus defensive filtering of stale wait-infeasible,
-    # in-place v2 pool refresh of cached `t3a_infeasible`, and legacy APIGen abstain cleanup.
+    # Global dedup by `dedup_key` (plus `(prompt, tools)` conflict dedup for `when2call` keeping `pref` priority),
+    # defensive filtering of stale wait-infeasible, in-place v2 pool refresh of cached `t3a_infeasible`,
+    # legacy APIGen abstain cleanup, and 32k-char cap on cached `apigen_mt` outliers.
     unique_items: List[Dict[str, Any]] = []
     seen_dk: Set[str] = set()
+    w2c_fp_to_idx: Dict[str, int] = {}
     stale_wait_inf_filtered = 0
     t3a_inf_refreshed = 0
     apigen_reclassified = 0
+    apigen_oversized_filtered = 0
+    when2call_conflict_deduped = 0
     for it in all_items:
         if _is_stale_t3a_wait_infeasible(it):
             stale_wait_inf_filtered += 1
@@ -4182,11 +4714,36 @@ def assemble_miles_global_datasets(
         if it.get("source") == "apigen_mt":
             it, fx = _sanitize_cached_apigen_mt_item(it)
             apigen_reclassified += fx
+            sft_r = it.get("sft") or {}
+            sft_msgs = sft_r.get("messages") or []
+            sft_tools = (sft_r.get("metadata") or {}).get("tools") or []
+            apigen_chars = len(json.dumps(sft_msgs, ensure_ascii=False)) + len(json.dumps(sft_tools, ensure_ascii=False))
+            if apigen_chars > APIGEN_MT_MAX_SERIALIZED_CHARS:
+                apigen_oversized_filtered += 1
+                continue
+        if it.get("source") == "when2call" and isinstance(it.get("sft"), dict):
+            w2c_fp = _prompt_fingerprint(it["sft"], is_sft=True)
+            is_pref_it = bool(it.get("dpo")) or "_pref_" in str(it.get("group_key") or "")
+            if w2c_fp in w2c_fp_to_idx:
+                prev_idx = w2c_fp_to_idx[w2c_fp]
+                prev_it = unique_items[prev_idx]
+                prev_is_pref = bool(prev_it.get("dpo")) or "_pref_" in str(prev_it.get("group_key") or "")
+                if is_pref_it and not prev_is_pref:
+                    unique_items[prev_idx] = it
+                elif is_pref_it and prev_is_pref and it.get("dpo"):
+                    prev_chosen = (prev_it.get("dpo") or [{}])[0].get("chosen") if prev_it.get("dpo") else None
+                    for drec in (it.get("dpo") or []):
+                        if prev_chosen is None or drec.get("chosen") == prev_chosen:
+                            prev_it.setdefault("dpo", []).append(drec)
+                when2call_conflict_deduped += 1
+                continue
         dk = str(it.get("dedup_key") or "")
         if dk and dk in seen_dk:
             continue
         if dk:
             seen_dk.add(dk)
+        if it.get("source") == "when2call" and isinstance(it.get("sft"), dict):
+            w2c_fp_to_idx[_prompt_fingerprint(it["sft"], is_sft=True)] = len(unique_items)
         unique_items.append(it)
 
     # Collect all unique DPO records (e.g. from When2Call `pref`) BEFORE Bucket 1 downsampling
@@ -4253,15 +4810,20 @@ def assemble_miles_global_datasets(
             b3_inf = _stratified_sample_items(b3_inf, max_inf, rng) if len(b3_inf) > max_inf else b3_inf
             raw_by_bucket["android_gxml"] = b3_real + b3_inf + b3_sum
 
-    # --- 1. SFT Assembly (1 SFT row per item) ---
+    # --- 1. SFT Assembly (1 SFT row per item, deduped on canonical `(prompt, tools)`) ---
     sft_avail = {k: len(v) for k, v in raw_by_bucket.items()}
     sft_targets = _compute_ratio_targets(sft_avail, ratios, max_total=max_sft_total)
     sft_all_records: List[Dict[str, Any]] = []
+    seen_sft_fp: Set[str] = set()
     for bkt in bucket_order:
         sampled_items = _stratified_sample_items(raw_by_bucket[bkt], sft_targets[bkt], rng)
         for it in sampled_items:
             if it.get("sft"):
-                sft_all_records.append(_normalize_record_for_miles(it["sft"], is_sft=True))
+                norm_sft = _normalize_record_for_miles(it["sft"], is_sft=True)
+                sfp = _prompt_fingerprint(norm_sft, is_sft=True)
+                if sfp not in seen_sft_fp:
+                    seen_sft_fp.add(sfp)
+                    sft_all_records.append(norm_sft)
 
     # --- 2. RL Assembly (expanded decision turns per item) ---
     rl_pool_by_bucket: Dict[str, List[Dict[str, Any]]] = {b: [] for b in bucket_order}
@@ -4288,10 +4850,16 @@ def assemble_miles_global_datasets(
     rl_avail = {k: len(v) for k, v in rl_pool_by_bucket.items()}
     rl_targets = _compute_ratio_targets(rl_avail, ratios, max_total=max_rl_total)
     rl_all_records: List[Dict[str, Any]] = []
+    seen_rl_fp: Set[str] = set()
     for bkt in bucket_order:
         pool_items = [{"subtype": (r.get("metadata") or {}).get("subtype", "other"), "rec": r} for r in rl_pool_by_bucket[bkt]]
         sampled = _stratified_sample_items(pool_items, rl_targets[bkt], rng)
-        rl_all_records.extend(_normalize_record_for_miles(x["rec"], is_sft=False) for x in sampled)
+        for x in sampled:
+            norm_rl = _normalize_record_for_miles(x["rec"], is_sft=False)
+            rfp = _prompt_fingerprint(norm_rl, is_sft=False)
+            if rfp not in seen_rl_fp:
+                seen_rl_fp.add(rfp)
+                rl_all_records.append(norm_rl)
 
     # --- 3. Unified Group-Level Train/Val Split Across SFT, RL & DPO (0 Cross-Split Leakage) ---
     unified_val_groups = _assign_unified_val_groups(
@@ -4415,11 +4983,20 @@ def assemble_miles_global_datasets(
     mt_source_share_rl = _pcts(_dist(mt_rl, "source")) if mt_rl else {}
 
     # T3A infeasible %, stale-wait check, and click/long_press geometric alts coverage
-    t3a_sft = [r for r in sft_train if (r.get("metadata") or {}).get("bucket") == "android_t3a"]
+    # Covers BOTH legacy `android_t3a` (v2) AND `t3a_gxml_v2` (v3, `bucket="android_gxml"`).
+    def _is_t3a_record(r: Dict[str, Any]) -> bool:
+        m = r.get("metadata") or {}
+        return (
+            m.get("bucket") == "android_t3a"
+            or m.get("ui_format") == T3A_GXML_UI_FORMAT
+            or m.get("task_type") in ("android_t3a", "android_t3a_summary")
+        )
+
+    t3a_sft = [r for r in sft_train if _is_t3a_record(r)]
     t3a_sft_inf = sum(1 for r in t3a_sft if (r.get("metadata") or {}).get("subtype") == "t3a_infeasible")
     t3a_infeasible_pct = round(100.0 * t3a_sft_inf / len(t3a_sft), 2) if t3a_sft else 0.0
 
-    t3a_rl = [r for r in rl_train if (r.get("metadata") or {}).get("bucket") == "android_t3a"]
+    t3a_rl = [r for r in rl_train if _is_t3a_record(r)]
     t3a_rl_inf = sum(1 for r in t3a_rl if (r.get("metadata") or {}).get("subtype") == "t3a_infeasible")
     t3a_infeasible_pct_rl = round(100.0 * t3a_rl_inf / len(t3a_rl), 2) if t3a_rl else 0.0
 
@@ -4549,6 +5126,8 @@ def assemble_miles_global_datasets(
     gxml_pruner_hash = compute_pruner_hash()
     gxml_prompt_hash = get_t3a_prompt_hash() if is_t3a_gxml_v2 else get_prompt_hash()
     ui_format_val = T3A_GXML_UI_FORMAT if is_t3a_gxml_v2 else ("v1compat_gxml_v2" if gui_bucket == "android_gxml" else "t3a_full")
+    fidelity_metrics = _compute_gxml_fidelity_metrics(sft_train + sft_val, rl_train + rl_val)
+    target_drop_rate = render_telemetry.get("target_drop_rate") if isinstance(render_telemetry, dict) else None
 
     health_metrics = {
         "gui_format": gui_format,
@@ -4557,6 +5136,12 @@ def assemble_miles_global_datasets(
         "schema_version": gxml_schema_ver if gui_bucket == "android_gxml" else "miles_global_v2",
         "pruner_hash": gxml_pruner_hash if gui_bucket == "android_gxml" else None,
         "prompt_hash": gxml_prompt_hash if gui_bucket == "android_gxml" else None,
+        "target_drop_rate": target_drop_rate,
+        "ellipsis_truncation_rate": fidelity_metrics["ellipsis_truncation_rate"],
+        "cap_hit_rate": fidelity_metrics["cap_hit_rate"],
+        "cjk_leak_rate": fidelity_metrics["cjk_leak_rate"],
+        "fidelity_metrics": fidelity_metrics,
+        "render_telemetry": render_telemetry,
         "parallel_share_sft": parallel_share_sft,
         "parallel_share_rl": parallel_share_rl,
         "bucket1_call_share_sft": bucket1_call_share_sft,
@@ -4603,6 +5188,8 @@ def assemble_miles_global_datasets(
             "stale_t3a_wait_infeasible_filtered": stale_wait_inf_filtered,
             "t3a_infeasible_refreshed": t3a_inf_refreshed,
             "apigen_stale_abstain_reclassified": apigen_reclassified,
+            "apigen_oversized_filtered": apigen_oversized_filtered,
+            "when2call_conflict_deduped": when2call_conflict_deduped,
             "sft_train": len(sft_train),
             "sft_val": len(sft_val),
             "sft_smoke_128": len(sft_smoke_128),
@@ -4632,6 +5219,8 @@ def assemble_miles_global_datasets(
     }
     (out_dir / "stats_and_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    eval_verified_report_str = str(eval_verified_report).strip() if eval_verified_report else ""
+    eval_verified_flag = bool(eval_verified_report_str)
     manifest: Dict[str, Any] = {
         "dataset_version": dataset_version,
         "gui_format": gui_format,
@@ -4639,6 +5228,16 @@ def assemble_miles_global_datasets(
         "schema_version": gxml_schema_ver if gui_bucket == "android_gxml" else "miles_global_v2",
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": _get_git_commit(),
+        "eval_verified": eval_verified_flag,
+        "eval_verified_report": eval_verified_report_str if eval_verified_flag else None,
+        "eval_verified_pruner_hash": (
+            (gxml_pruner_hash if gui_bucket == "android_gxml" else None) if eval_verified_flag else None
+        ),
+        "target_drop_rate": target_drop_rate,
+        "ellipsis_truncation_rate": fidelity_metrics["ellipsis_truncation_rate"],
+        "cap_hit_rate": fidelity_metrics["cap_hit_rate"],
+        "cjk_leak_rate": fidelity_metrics["cjk_leak_rate"],
+        "render_telemetry": render_telemetry,
         "config": {
             "ratios": ratios,
             "val_ratio": val_ratio,
@@ -4730,7 +5329,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-rl-total", type=int, default=0)
     ap.add_argument("--val-ratio", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=2026)
-    ap.add_argument("--force", action="store_true", help="Force re-fetch ignoring cached shards")
+    ap.add_argument("--force", action="store_true", help="Force re-fetch ignoring all cached shards")
+    ap.add_argument(
+        "--force-ac-ir",
+        action="store_true",
+        help="Force Option B re-extraction of ONLY AndroidControl raw_ui_ir + ac_gxml shards without re-downloading Bucket 1/2 HF datasets",
+    )
+    ap.add_argument(
+        "--eval-verified-report",
+        type=str,
+        default=None,
+        help="Path to single-variable eval report verifying this pruner_hash; sets manifest eval_verified=True",
+    )
     args = ap.parse_args(argv)
 
     gui_format = args.gui_format or (T3A_GXML_UI_FORMAT if args.version == "v3" else "t3a")
@@ -4843,13 +5453,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             all_items.extend(fetch_and_clean_apigen_mt(local_api, guards, force=args.force))
 
     ac_ids = parse_shard_spec(args.ac_shards)
+    ac_render_telemetry: Optional[Dict[str, Any]] = None
     if ac_ids:
         if gui_format in (T3A_GXML_UI_FORMAT, "grouped_xml"):
             shard_ui_format = T3A_GXML_UI_FORMAT if gui_format == T3A_GXML_UI_FORMAT else "v1compat_gxml_v2"
             args.raw_ir_dir.mkdir(parents=True, exist_ok=True)
+            ac_force = bool(args.force or args.force_ac_ir)
             print(
                 f"[ac_gxml] building {len(ac_ids)} shards ({ac_ids[0]:02d}..{ac_ids[-1]:02d}) "
-                f"with {args.ac_workers} workers (ui_format={shard_ui_format}, raw_ir_dir={args.raw_ir_dir}) ...",
+                f"with {args.ac_workers} workers (ui_format={shard_ui_format}, raw_ir_dir={args.raw_ir_dir}, "
+                f"force_ac_ir={ac_force}) ...",
                 flush=True,
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.ac_workers)) as pool:
@@ -4860,7 +5473,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         shard_dir,
                         args.raw_ir_dir,
                         max_episodes=args.ac_max_episodes_per_shard,
-                        force=args.force,
+                        force=ac_force,
                         heldout_pkgs=heldout_pkgs,
                         ui_format=shard_ui_format,
                     ): sid
@@ -4872,6 +5485,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     shard_rows = _read_jsonl(p)
                     all_items.extend(shard_rows)
                     print(f"[ac_gxml] loaded shard {sid:02d}: {len(shard_rows)} items", flush=True)
+
+            cur_pruner_hash = compute_pruner_hash()
+            merged_tel = _new_render_telemetry()
+            tel_shards_loaded = 0
+            for sid in ac_ids:
+                tp = shard_dir / f"ac_gxml_{sid:02d}.telemetry.json"
+                if tp.is_file():
+                    try:
+                        td = json.loads(tp.read_text(encoding="utf-8"))
+                        if (
+                            isinstance(td, dict)
+                            and td.get("pruner_hash") == cur_pruner_hash
+                            and td.get("ui_format") == shard_ui_format
+                        ):
+                            _merge_render_telemetry(merged_tel, td)
+                            tel_shards_loaded += 1
+                    except Exception:
+                        pass
+            if tel_shards_loaded > 0:
+                merged_tel["shards_measured"] = tel_shards_loaded
+                ac_render_telemetry = merged_tel
         else:
             fetch_ids: List[int] = []
             for sid in ac_ids:
@@ -4943,6 +5577,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cli_args=cli_args_dict,
         gui_format=gui_format,
         dataset_version=dataset_version,
+        eval_verified_report=args.eval_verified_report,
+        render_telemetry=ac_render_telemetry,
     )
     elapsed = time.time() - t0
     print(f"\n[done] elapsed={elapsed:.1f}s out_dir={out_dir}", flush=True)

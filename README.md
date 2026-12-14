@@ -6,30 +6,29 @@
 
 ## 1. 数据集概览 (`miles_global_v3`，推荐；历史归档 `miles_global_v2` / `miles_global_v1`)
 
-最新全量训练/验证数据通过 GitHub Release [`miles-global-v3-data`](https://github.com/yztao92/aiphone-miles-training/releases/tag/miles-global-v3-data) 分发（总计 **118,050 Train + 6,118 Val**，含 SFT / GRPO RL / When2Call DPO，0 泄露、0 跨分片 Prompt 重叠；历史扁平 T3A 版 `miles_global_v2` 与 `miles_global_v1` 分别保留于 [`miles-global-v2-data`](https://github.com/yztao92/aiphone-miles-training/releases/tag/miles-global-v2-data) 与 [`miles-global-v1-data`](https://github.com/yztao92/aiphone-miles-training/releases/tag/miles-global-v1-data)）：
+最新全量训练/验证数据通过 GitHub Release [`miles-global-v3-data`](https://github.com/yztao92/aiphone-miles-training/releases/tag/miles-global-v3-data) 分发（总计 **117,540 Train + 6,308 Val**，含 SFT / GRPO RL / When2Call DPO，0 泄露、0 跨分片 Prompt 重叠、`eval_verified=true`；历史扁平 T3A 版 `miles_global_v2` 与 `miles_global_v1` 分别保留于 [`miles-global-v2-data`](https://github.com/yztao92/aiphone-miles-training/releases/tag/miles-global-v2-data) 与 [`miles-global-v1-data`](https://github.com/yztao92/aiphone-miles-training/releases/tag/miles-global-v1-data)）：
 
-### 相比 `v2` 的核心升级（单变量对照 `t3a_gxml_v2` + 65.6× 纯 UI 压缩）
+### 相比 `v2` 的核心升级（冻版单变量对照 `t3a_gxml_v2` + `eval_verified` 硬门禁）
 - **受控单变量架构 (`t3a_gxml_v2` = 官方 T3A 外壳 + 0-based `gxml_v2` UI)**：
   - **外层 Prompt 与动作协议 100% 保持 AndroidWorld 官方 T3A 字节级一致**（`ACTION_SELECTION_PROMPT_TEMPLATE` / `SUMMARIZATION_PROMPT_TEMPLATE`、`Reason: ...\nAction: {...}`、0-based `index`、`status: complete|infeasible`、`prompt_hash=25fbfbe9e22d`），与评测器 `T3AGroupedXmlAgent(t3a.T3A)` 及历史 `v2` 形成严格单变量对照；
-  - **仅将 UI 描述区替换为规范 0-based Grouped XML vNext (`gxml_v2`)**（`pruner_hash=193a9bd17f57`、`runtime_slim=True` 最多 30 节点 + 320-tok 纯整数确定性预算控制器，与 Android 端侧 Kotlin `GroupedXmlTreePruner.kt` / `PrunerV3.kt` 逐字节对齐，再经 `format_gxml_v2_for_t3a()` 无损转为 0-based `[0]..[N-1]`）。
-- **极致 Token 压缩（Qwen3.5-4B `tokenizer.json` 真实 BPE 实测，`N=500`, `seed=42`, `v2` vs `v3` Action-Selection RL 样本）**：
-  - **纯 UI 区块**（`extract_ui_elements_description_from_t3a_prompt`）：均值 **9,866.50 → 150.34 tok（-98.48%，65.63× 压缩）**；p50 **9,287 → 136 tok（-98.54%）**；p95 **17,122 → 284 tok（-98.34%）**；max **18,656 → 425 tok**；
-  - **完整 RL Prompt**（官方 T3A 外壳 + UI）：均值 **11,567.87 → 1,850.80 tok（-84.00%，6.25× 压缩）**；p50 **10,986 → 1,808 tok（-83.54%）**；p95 **18,796 → 2,154 tok（-88.54%）**；max **20,314 → 4,031 tok**（全 GUI 含 summary 样本均值 **11,919.68 → 1,809.08 tok，-84.82%**）；
-  - **磁盘体积**：`sft_train.jsonl` **342.9 MiB**（vs v2 844.6 MiB，**-59.4%**）、`rl_train.jsonl` **705.1 MiB**（vs v2 1.57 GiB，**-56.3%**），显著提升集群吞吐与 Batch Size。
-- **不可达任务、总结步与几何等价节点闭环**：保留原生多步 `t3a_infeasible`（控比 ≤ 2%：**1.59%** SFT / **1.60%** RL，**245** 个唯一不可达目标）与 `t3a_summary`（**5.95%** SFT / **6.03%** RL），并补充 0-based `acceptable_alts`（1.46% click 覆盖）与 `miles_reward.py` 越界 `-0.75` / 过早 `status:complete` `-1.0` 对称惩罚。
-- **Raw UI IR 解耦 (`raw_ui_ir.py`)**：支持持久化轻量原始界面树（20 shards 仅 127 MB），按 `(ui_format, pruner_hash, prompt_hash)` 校验缓存并全离线重渲染。
+  - **仅将 UI 描述区替换为冻版 0-based Grouped XML vNext (`gxml_v2`)**（**`pruner_hash=b0b0b7e13cfa`**、`runtime_slim=True` 最多 **64 节点 / 900-tok 预算 / 512 字符标签上限**，英文屏 0% 中文标签污染，保留文件名/邮箱/图标语义/多行输入换行与正确多窗口 Z 序，与 Android 端侧 Kotlin `GroupedXmlTreePruner.kt` / `PrunerV3.kt` 逐字节对齐，再经 `format_gxml_v2_for_t3a()` 无损转为 0-based `[0]..[N-1]`）。
+- **单变量评测实证达标（`eval_verified=true`）与信息保真硬审计全绿**：
+  - AndroidWorld 8 题 F 类定点复测 **`8/8 reward=1.0`（7/8 直接 PASS）**，24 题 `OnlyT3A` 丢题累计挽回 **18/24（75.0%）**，`Inkling-2-Mini` 从 24.14% 跃升至推算 **39.66%（46/116）**，在保持高压缩率（均值 ~272 tok/屏）的同时追回与未压缩原版 T3A 82% 差距；
+  - 全量 54,817 UI 块硬审计：`…` 截断率 **6.53%**（红线 ≤10%）、64 节点满载率 **1.20%**（红线 ≤3%）、英文屏中文污染 **0.23%**（红线 ≤1%）、`distinct_click_ids=64`（`sft_train` 含 **422** 条、`rl_train` 含 **746** 条 `index >= 30` 密集屏样本）；7 项跨 split 重叠全部归零、0 条同 `(prompt, tools)` 矛盾标签。
+- **全模型通用训练与打分管线**：`train_colab_miles_v3.py` / `train_colab_iterative_rl.py` / `miles_reward.py` 统一兼容 LFM2、Qwen3.5（XML `<tool_call>` + `enable_thinking=False`）、LFM2.5-QAD 与 Inkling（`args` / 预填 `</think>`），默认跳过内联 Stage 3 小 GRPO 直进全量 Iterative GRPO（`lora_dropout=0.0`、`max_prompt_len=7680`、`max_new_tokens=512`），并在开训前强制核验 `manifest.json` 的 `pruner_hash` 与 `eval_verified=true`。
+- **未过滤 Raw UI IR 彻底解耦 (`raw_ui_ir.py`)**：20 分片原始界面树完整存盘（无 30 节点预过滤、0 断步、100% 保存终屏），按 `(ui_format, pruner_hash, prompt_hash)` 校验缓存并全离线重渲染。
 
 | 文件 | 样本数 | 用途 | 桶配比 / 核心指标 |
 | --- | ---: | --- | --- |
-| `sft_train.jsonl` | 39,104 | Stage A 全量 SFT 训练 | `tool_call` 29.91% / `multi_turn` 25.03% / `android_gxml` 45.06%（并行调用 **30.95%**） |
-| `sft_val.jsonl` | 2,045 | Stage A SFT 验证 | 95/5 分组切分（Prompt 重叠 = 0） |
-| `rl_train.jsonl` | 70,504 | Stage B 全量 GRPO RL 训练 | `tool_call` 29.88% / `multi_turn` 25.02% / `android_gxml` 45.11%（并行调用 **24.02%**，纯 UI 均 **150.34 BPE tok** / 完整 Prompt 均 **1,850.80 BPE tok**） |
-| `rl_val.jsonl` | 3,624 | Stage B GRPO RL 验证 | 95/5 分组切分（Prompt 重叠 = 0） |
-| `dpo_train.jsonl` | 8,442 | `When2Call` 边界校准 DPO 训练 | 保留真实 `(chosen, rejected)` 偏好对（`chosen==rejected` = 0） |
-| `dpo_val.jsonl` | 449 | `When2Call` DPO 验证 | 95/5 分组切分（与 SFT/RL 零重叠） |
+| `sft_train.jsonl` | 38,736 | Stage A 全量 SFT 训练 | `tool_call` 30.05% / `multi_turn` 24.98% / `android_gxml` 44.97%（含 422 条 `index>=30`） |
+| `sft_val.jsonl` | 2,012 | Stage A SFT 验证 | 95/5 分组切分（Prompt 与 `_inf` 重叠 = 0） |
+| `rl_train.jsonl` | 70,330 | Stage B 全量 GRPO RL 训练 | `tool_call` 30.06% / `multi_turn` 25.03% / `android_gxml` 44.92%（含 746 条 `index>=30`） |
+| `rl_val.jsonl` | 3,817 | Stage B GRPO RL 验证 | 95/5 分组切分（Prompt 与 `_inf` 重叠 = 0） |
+| `dpo_train.jsonl` | 8,474 | `When2Call` 边界校准 DPO 训练 | 保留真实 `(chosen, rejected)` 偏好对（`chosen==rejected` = 0） |
+| `dpo_val.jsonl` | 479 | `When2Call` DPO 验证 | 95/5 分组切分（与 SFT/RL 零重叠） |
 | `sft_smoke_128.jsonl` | 128 | SFT 冒烟集（已随仓库内置） | 分层抽样 |
-| `rl_smoke_128.jsonl` | 128 | RL 冒烟集（已随仓库内置） | 分层抽样（`tool_call` 38 / `multi_turn` 32 / `android_gxml` 58） |
-| `stats_and_audit.json` / `manifest.json` | — | 分布统计、泄露拦截与 SHA-256 清单（已随仓库内置） | BFCL v4 + tau2-bench 0 泄露，`pruner_hash=193a9bd17f57`、`prompt_hash=25fbfbe9e22d`，51,949 条 `android_gxml` (`t3a_gxml_v2`) 审计 0 违规 |
+| `rl_smoke_128.jsonl` | 128 | RL 冒烟集（已随仓库内置） | 分层抽样 |
+| `stats_and_audit.json` / `manifest.json` | — | 分布统计、保真遥测与 `eval_verified` 清单（已随仓库内置） | BFCL v4 + tau2-bench 0 泄露，`pruner_hash=b0b0b7e13cfa`、`prompt_hash=25fbfbe9e22d`、`eval_verified=true`，51,703 条 `android_gxml` 审计 0 违规 |
 
 数据来源均为公开开源数据集（`ToolACE`、`When2Call`、`APIGen-MT-5k`、`Agent-Ark/Toucan-1.5M` 真实 MCP 并行/多轮/报错恢复精选、`AndroidControl` 20 shards 离线重渲染 `t3a_gxml_v2` 格式），详见 `model_training/data/miles_global_v3/stats_and_audit.json` 与 `manifest.json`。
 
@@ -215,7 +214,7 @@ ray stop --force >/dev/null 2>&1 || true
 ray start --head --num-gpus "${NGPUS}" --include-dashboard=false --disable-usage-stats
 ```
 
-### Stage A：全量 SFT (`sft_train.jsonl`, 39,104 条)
+### Stage A：全量 SFT (`sft_train.jsonl`, 38,736 条)
 
 ```bash
 MODEL_LOCAL="/workspace/models/<your-base-model>"
@@ -250,9 +249,9 @@ python3 "${MILES_ROOT}/train.py" \
     --max-tokens-per-gpu 16384
 ```
 
-> 注：39,104 / 64 = 611 steps/epoch；按需调整 `--num-rollout` 与 `--max-tokens-per-gpu`。若卡显存紧张可加 `--optimizer-cpu-offload`。
+> 注：38,736 / 64 = 605 steps/epoch；按需调整 `--num-rollout` 与 `--max-tokens-per-gpu`。若卡显存紧张可加 `--optimizer-cpu-offload`。
 
-### Stage B：全量 GRPO RL (`rl_train.jsonl`, 70,504 条)
+### Stage B：全量 GRPO RL (`rl_train.jsonl`, 70,330 条)
 
 将 `--hf-checkpoint` 指向 Stage A 产出的 HF checkpoint 目录（或导出后的 HF 权重）：
 

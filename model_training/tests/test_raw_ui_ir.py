@@ -416,6 +416,112 @@ class TestRawUiIr(unittest.TestCase):
         pruned = pgx.prune_tree_grouped_xml(ir.dict_to_raw_xml_node(d), screen_w=sw, screen_h=sh, runtime_slim=True)
         self.assertTrue(any("Cyclic Child" in el.label for el in pruned.elements.values()))
 
+    def test_ac_forest_proto3_defaults_for_visible_and_enabled(self) -> None:
+        from tests.test_miles_global_dataset import _enc_bounds, _enc_field_bytes, _enc_field_varint
+
+        def _proto3_node(
+            x1: int, y1: int, x2: int, y2: int, text: str, *, visible: bool, enabled: bool, clickable: bool = True
+        ) -> bytes:
+            # Proto3 omits false booleans from wire bytes (field 23=is_visible_to_user, field 16=is_enabled).
+            b = _enc_field_bytes(2, _enc_bounds(x1, y1, x2, y2))
+            b += _enc_field_bytes(3, b"android.widget.Button")
+            b += _enc_field_bytes(6, b"com.demo.app")
+            b += _enc_field_bytes(7, text.encode("utf-8"))
+            if clickable:
+                b += _enc_field_varint(14, 1)
+            if enabled:
+                b += _enc_field_varint(16, 1)
+            if visible:
+                b += _enc_field_varint(23, 1)
+            return b
+
+        forest = _enc_forest(
+            [
+                _proto3_node(40, 300, 500, 420, "Visible Enabled", visible=True, enabled=True),
+                _proto3_node(40, 460, 500, 580, "Visible Disabled", visible=True, enabled=False),
+                _proto3_node(40, 620, 500, 740, "Hidden Offscreen", visible=False, enabled=True),
+            ]
+        )
+        root, sw, sh, pkg = ir.ac_forest_to_raw_tree(forest)
+        self.assertIsNotNone(root)
+        self.assertEqual(pkg, "com.demo.app")
+        pruned = pgx.prune_tree_grouped_xml(root, screen_w=sw, screen_h=sh, runtime_slim=True)
+        self.assertIn("]Visible Enabled", pruned.xml_text)
+        self.assertIn(":disabled]Visible Disabled", pruned.xml_text)
+        self.assertNotIn("Hidden Offscreen", pruned.xml_text)
+
+    def test_ac_forest_multi_window_z_order_and_systemui_pkg_preserved(self) -> None:
+        from tests.test_miles_global_dataset import _enc_bounds, _enc_field_bytes, _enc_field_varint
+
+        def _mk_win(layer: int, bounds: tuple[int, int, int, int], nodes: list[bytes]) -> bytes:
+            tree = b"".join(_enc_field_bytes(1, nb) for nb in nodes)
+            w = _enc_field_bytes(1, _enc_bounds(*bounds))
+            if layer:
+                w += _enc_field_varint(4, layer)
+            w += _enc_field_bytes(11, tree)
+            return _enc_field_bytes(1, w)
+
+        # Android getWindows() descending layer order: systemui (layer=3, 2 roots), popup menu (layer=2), main app (layer=0)
+        sys_win = _mk_win(
+            3,
+            (0, 0, 1080, 120),
+            [
+                _enc_node(x1=20, y1=10, x2=180, y2=90, text="12:00", pkg="com.android.systemui", clickable=False),
+                _enc_node(x1=900, y1=10, x2=1060, y2=90, text="100%", pkg="com.android.systemui", clickable=False),
+            ],
+        )
+        popup_win = _mk_win(
+            2,
+            (658, 265, 1080, 868),
+            [
+                _enc_node(x1=658, y1=265, x2=1080, y2=868, cls="android.widget.FrameLayout", pkg="com.demo.note", clickable=False, child_ids=[1]),
+                _enc_node(x1=680, y1=600, x2=1040, y2=720, text="Share", pkg="com.demo.note", clickable=True),
+            ],
+        )
+        main_win = _mk_win(
+            0,
+            (0, 0, 1080, 2400),
+            [
+                _enc_node(x1=0, y1=0, x2=1080, y2=2400, cls="android.widget.FrameLayout", pkg="com.demo.note", clickable=False, child_ids=[1]),
+                _enc_node(x1=40, y1=400, x2=1040, y2=1200, cls="android.widget.EditText", text="Grocery", pkg="com.demo.note", clickable=True, editable=True),
+            ],
+        )
+        forest_bytes = sys_win + popup_win + main_win
+        root, sw, sh, fg_pkg = ir.ac_forest_to_raw_tree(forest_bytes)
+        self.assertIsNotNone(root)
+        self.assertEqual(fg_pkg, "com.demo.note")
+        # Sorted ascending by layer: [main(0), popup(2), systemui(3)]
+        self.assertEqual([ch.window_layer for ch in root.children], [0, 2, 3])
+        self.assertEqual(root.children[2].pkg, "com.android.systemui")
+        pruned = pgx.prune_tree_grouped_xml(root, screen_w=sw, screen_h=sh, runtime_slim=True)
+        # Popup "Share" survives on top (NOT erased by background window!) and non-modal popup does not wipe out "Grocery"
+        self.assertIn("]Share", pruned.xml_text)
+        self.assertIn(":input]Grocery", pruned.xml_text)
+        self.assertNotIn("12:00", pruned.xml_text)
+
+    def test_build_t3a_reason_word_boundary_trim_and_quote_sanitization(self) -> None:
+        long_goal = (
+            'Open Markor and create a new note titled "Quarterly Planning" containing the full summary of '
+            "engineering milestones, delivery schedules, budget allocations, hardware inventory, and follow-up action items for next quarter"
+        )
+        long_txt = (
+            'Please remember to review "Section 4" with Alice, Bob, and Charlie before Friday afternoon '
+            "so we can finalize the release checklist cleanly without cutting words"
+        )
+        r_click, _ = ir.build_t3a_reason_and_summary({"action_type": "click", "index": 2}, long_goal, target_label="Save")
+        self.assertEqual(r_click.count('"') % 2, 0, r_click)
+        self.assertIn("engineering milestones", r_click)
+        self.assertNotIn("next quarter", r_click)  # trimmed <= 180 chars cleanly at word boundary
+        self.assertNotIn("allocati\"", r_click)
+
+        r_type, s_type = ir.build_t3a_reason_and_summary(
+            {"action_type": "input_text", "index": 1, "text": long_txt}, long_goal, target_label="Note body"
+        )
+        self.assertEqual(r_type.count('"') % 2, 0, r_type)
+        self.assertEqual(s_type.count('"') % 2, 0, s_type)
+        self.assertIn("'Section 4'", r_type)
+        self.assertNotIn("without cutting words", r_type)
+
 
 if __name__ == "__main__":
     unittest.main()

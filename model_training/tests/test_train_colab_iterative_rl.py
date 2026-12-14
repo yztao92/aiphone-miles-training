@@ -6,17 +6,24 @@ from __future__ import annotations
 import base64
 import collections
 import io
+import json
 import math
 import struct
+import tempfile
 import unittest
+from pathlib import Path
 
 from model_training.train_colab_iterative_rl import (
+    _append_safety_lock_flags,
     build_active_group_records,
+    build_arg_parser,
     compute_clean_group_advantages,
     compute_grpo_loss_terms,
     decode_routed_experts_u8_bytes,
+    encode_grpo_prompt_row,
     extract_strict_tito_completion,
     partition_rl_rows_stratified,
+    verify_rl_dataset_safety_lock,
 )
 
 
@@ -247,6 +254,97 @@ class TestTrainColabIterativeRL(unittest.TestCase):
         self.assertAlmostEqual(float(pg2.item()), -1.28 * 2.0, places=4)
         self.assertGreater(float(kl2.item()), 0.0)
         self.assertAlmostEqual(clip_f2, 1.0, places=6)
+
+    def test_cli_defaults_updated_for_clean_grpo(self) -> None:
+        args = build_arg_parser().parse_args([])
+        self.assertEqual(args.lora_dropout, 0.0)
+        self.assertEqual(args.max_prompt_len, 7680)
+        self.assertEqual(args.max_new_tokens, 512)
+        self.assertEqual(args.sglang_context_len, 8704)
+        self.assertFalse(args.allow_unverified)
+        self.assertIsNone(args.expected_pruner_hash)
+
+    def test_safety_lock_2_blocks_unverified_or_stale_and_forwards_flags(self) -> None:
+        exp_hash = "cafe12345678"
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+
+            # 1. Missing manifest.json -> fails
+            args_missing = build_arg_parser().parse_args(
+                ["--data-dir", str(data_dir), "--expected-pruner-hash", exp_hash]
+            )
+            with self.assertRaises(FileNotFoundError):
+                verify_rl_dataset_safety_lock(args_missing)
+
+            # 2. Stale pruner_hash -> fails even with --allow-unverified
+            (data_dir / "manifest.json").write_text(
+                json.dumps({"pruner_hash": "dead00000000", "eval_verified": True, "eval_verified_pruner_hash": "dead00000000"}),
+                encoding="utf-8",
+            )
+            args_stale = build_arg_parser().parse_args(
+                ["--data-dir", str(data_dir), "--expected-pruner-hash", exp_hash, "--allow-unverified"]
+            )
+            with self.assertRaises(RuntimeError):
+                verify_rl_dataset_safety_lock(args_stale)
+
+            # 3. Matching hash, eval_verified=False -> fails on full run, passes on --allow-unverified or --dry-run-smoke
+            (data_dir / "manifest.json").write_text(
+                json.dumps({"pruner_hash": exp_hash, "eval_verified": False}),
+                encoding="utf-8",
+            )
+            args_full = build_arg_parser().parse_args(
+                ["--data-dir", str(data_dir), "--expected-pruner-hash", exp_hash]
+            )
+            with self.assertRaises(RuntimeError):
+                verify_rl_dataset_safety_lock(args_full)
+
+            args_bypass = build_arg_parser().parse_args(
+                ["--data-dir", str(data_dir), "--expected-pruner-hash", exp_hash, "--allow-unverified"]
+            )
+            verify_rl_dataset_safety_lock(args_bypass)
+
+            args_smoke = build_arg_parser().parse_args(
+                ["--data-dir", str(data_dir), "--expected-pruner-hash", exp_hash, "--dry-run-smoke"]
+            )
+            verify_rl_dataset_safety_lock(args_smoke)
+
+            # 4. Valid manifest with eval_verified=True and matching hash passes full run
+            (data_dir / "manifest.json").write_text(
+                json.dumps({"pruner_hash": exp_hash, "eval_verified": True, "eval_verified_pruner_hash": exp_hash}),
+                encoding="utf-8",
+            )
+            m = verify_rl_dataset_safety_lock(args_full)
+            self.assertEqual(m["pruner_hash"], exp_hash)
+
+            # 5. Subprocess flag forwarding preserves both flags
+            cmd = ["python", "script.py"]
+            _append_safety_lock_flags(cmd, args_bypass)
+            self.assertIn("--allow-unverified", cmd)
+            self.assertIn("--expected-pruner-hash", cmd)
+            self.assertIn(exp_hash, cmd)
+
+    def test_grpo_prompt_encoding_safe_enable_thinking_false_on_qwen35(self) -> None:
+        qwen_dir = Path(__file__).resolve().parent.parent / "base_model_qwen35_4b"
+        if not qwen_dir.exists():
+            self.skipTest("base_model_qwen35_4b not present locally")
+        try:
+            from transformers import AutoTokenizer
+        except ImportError:
+            self.skipTest("transformers not installed in this python environment")
+
+        qtok = AutoTokenizer.from_pretrained(str(qwen_dir))
+        row = {
+            "prompt": [{"role": "user", "content": "Check weather in Tokyo"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}],
+            "label": {"expected_behavior": "call", "tool_calls": []},
+            "metadata": {"bucket": "tool_call", "subtype": "single", "task_type": "tool_call"},
+        }
+        item = encode_grpo_prompt_row(row, qtok, max_prompt_len=7680)
+        self.assertIsNotNone(item)
+        assert item is not None
+        decoded = qtok.decode(item["prompt_ids"])
+        # With enable_thinking=False, Qwen3.5 closes the empty think block before assistant generation
+        self.assertTrue(decoded.endswith("<think>\n\n</think>\n\n"), f"Unexpected prompt suffix: {decoded[-40:]!r}")
 
 
 if __name__ == "__main__":
